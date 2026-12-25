@@ -3,7 +3,7 @@
 Makes the iOS devices of local and remote `usbmuxd` instances available on one
 socket, so remote devices appear to be connected locally. A port of
 [usbfluxd](https://github.com/corellium/usbfluxd) to
-[Blood](https://github.com/anomalyco/blood), part of the MOR project. macOS only.
+[Blood](https://github.com/anomalyco/blood), part of the Mac on Blood project. macOS only.
 
 **Not yet tried with a real iPhone or iPad.** Blood is pre-alpha software, so
 prefer the original for anything you depend on.
