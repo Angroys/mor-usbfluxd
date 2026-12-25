@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+Package {
+    name: "usbfluxd"
+    version: "0.1.0"
+    entry: "usbfluxd.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "socket", "bind", "listen", "accept", "connect", "getsockopt", "setsockopt", "fcntl",
+            "read", "write", "close", "pipe", "poll", "kqueue", "kevent", "signal",
+            "lstat", "chmod", "unlink", "rename", "open", "flock", "getcwd", "chdir",
+            "fork", "setsid", "dup2", "_exit", "usleep", "getrlimit", "setrlimit",
+            "clock_gettime_nsec_np", "strerror", "openlog", "syslog",
+            "getaddrinfo", "freeaddrinfo", "malloc", "free", "memcpy",
+            "DNSServiceBrowse", "DNSServiceResolve", "DNSServiceGetAddrInfo",
+            "DNSServiceRefSockFD", "DNSServiceProcessResult", "DNSServiceRefDeallocate",
+            "usbfluxd_on_browse", "usbfluxd_on_resolve", "usbfluxd_on_address"
+        ]
+    }
+    deps: [Dep { name: "xml", source: .Blood, caps: [] }]
+}

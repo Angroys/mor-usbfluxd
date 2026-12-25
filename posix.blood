@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+/// The macOS system calls the daemon needs, and small helpers around them.
+///
+/// Descriptors are plain `i32`s with -1 for none: the event loop keeps them in tables, and polls
+/// sockets, a signal queue and DNS-SD connections side by side.
+namespace posix
+
+@repr(C) @derive(Copy)
+pub struct PollFd { pub fd: i32, pub events: i16, pub revents: i16 }
+
+@repr(C) @derive(Copy)
+pub struct Kevent { ident: u64, filter: i16, flags: u16, fflags: u32, data: i64, udata: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Pair { pub a: i32, pub b: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Limit { soft: u64, hard: u64 }
+
+pub extern service Posix {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept(fd: i32, address: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: i32, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn setsockopt(fd: i32, level: i32, name: i32, mut value: i32, len: u32) -> i32 = "setsockopt"
+    fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn pipe(mut ends: Pair) -> i32 fails { std.os.Errno } = "pipe"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    fn kevent(queue: i32, @ptr changes: [Kevent], count: i32, events: u64, room: i32, timeout: u64) -> i32 fails { std.os.Errno } = "kevent"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+    fn c_lstat(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "lstat"
+    fn c_chmod(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "chmod"
+    fn c_unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
+    fn c_rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
+    fn c_open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn getcwd(@ptr mut out: [u8], size: u64) -> u64 = "getcwd"
+    fn c_chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn exit_now(status: i32) = "_exit"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn getrlimit(what: i32, mut limit: Limit) -> i32 = "getrlimit"
+    fn setrlimit(what: i32, limit: Limit) -> i32 = "setrlimit"
+    fn clock_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn strerror(code: i32) -> std.ffi.CStr = "strerror"
+    fn openlog(name: std.ffi.CStr, options: i32, facility: i32) = "openlog"
+    fn syslog(priority: i32, format: std.ffi.CStr, ...text: std.ffi.CStr) = "syslog"
+}
+
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+/// POLLERR, POLLHUP and POLLNVAL.
+pub const HANGUP: i16 = 0x38
+
+pub const ENOENT: i32 = 2
+pub const EINTR: i32 = 4
+pub const EINVAL: i32 = 22
+pub const EAGAIN: i32 = 35
+pub const EINPROGRESS: i32 = 36
+pub const ENAMETOOLONG: i32 = 63
+pub const ECONNREFUSED: i32 = 61
+
+const AF_UNIX: u8 = 1
+const SOCK_STREAM: i32 = 1
+const F_SETFD: i32 = 2
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 4
+const SOL_SOCKET: i32 = 0xffff
+const SO_ERROR: i32 = 0x1007
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+const SIGPIPE: i32 = 13
+const RLIMIT_NOFILE: i32 = 8
+const CLOCK_UPTIME_RAW: i32 = 8
+/// Size of `sun_path`, which also needs a terminating NUL.
+const UNIX_PATH_SIZE: u64 = 104
+
+/// A C copy of `text`, which a NUL would cut short.
+pub fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL } }
+}
+
+pub fn lstat(path: str, mut out: Vec<u8>) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.c_lstat(c_text(path)?, mut out)? }
+}
+
+pub fn chmod(path: str, mode: u16) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.c_chmod(c_text(path)?, mode)? }
+}
+
+pub fn unlink(path: str) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.c_unlink(c_text(path)?)? }
+}
+
+pub fn rename(from: str, to: str) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.c_rename(c_text(from)?, c_text(to)?)? }
+}
+
+pub fn chdir(path: str) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.c_chdir(c_text(path)?)? }
+}
+
+pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { Posix.c_open(c_text(path)?, flags, mode)? }
+}
+
+pub fn error_text(code: i32) -> str needs { Posix } {
+    let text = Posix.strerror(code).to_str() ?? "unknown error"
+    "$text (os error $code)"
+}
+
+/// Milliseconds on a clock that never goes back.
+pub fn now_ms() -> u64 needs { Posix } { Posix.clock_ns(CLOCK_UPTIME_RAW) / 1_000_000 }
+
+pub fn close(fd: i32) needs { Posix } {
+    if fd >= 0 { let _ = Posix.close(fd) }
+}
+
+/// Makes `fd` non-blocking and keeps it out of child processes.
+pub fn prepare(fd: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.fcntl(fd, F_SETFD, 1)?
+    let flags = Posix.fcntl(fd, F_GETFL, 0)?
+    let _ = Posix.fcntl(fd, F_SETFL, flags | O_NONBLOCK)?
+}
+
+fn unix_address(path: str) -> Vec<u8> fails { std.os.Errno } {
+    if path.len() >= UNIX_PATH_SIZE { fail std.os.Errno { code: ENAMETOOLONG } }
+    let address: Vec<u8> = Vec.filled<u8>(2 + UNIX_PATH_SIZE, 0)
+    address[0] = address.len().to_u8()
+    address[1] = AF_UNIX
+    for i in 0..path.len() { address[2 + i] = path.byte(i) }
+    address
+}
+
+/// Connects to the Unix socket at `path`. The socket is non-blocking afterwards.
+pub fn connect_unix(path: str) -> i32 needs { Posix } fails { std.os.Errno } {
+    let address = unix_address(path)?
+    let fd = Posix.socket(AF_UNIX.to_i32(), SOCK_STREAM, 0)?
+    try {
+        let _ = Posix.connect(fd, address, address.len().to_u32())?
+        prepare(fd)?
+    } catch {
+        std.os.Errno { code } => { close(fd); fail std.os.Errno { code } }
+    }
+    fd
+}
+
+/// Takes a waiting connection. `listener` is non-blocking, and so is the result.
+pub fn accept(listener: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    let fd = Posix.accept(listener, 0, 0)?
+    try { prepare(fd)? } catch {
+        std.os.Errno { code } => { close(fd); fail std.os.Errno { code } }
+    }
+    fd
+}
+
+pub fn listen_unix(path: str) -> i32 needs { Posix } fails { std.os.Errno } {
+    let address = unix_address(path)?
+    let fd = Posix.socket(AF_UNIX.to_i32(), SOCK_STREAM, 0)?
+    try {
+        let _ = Posix.bind(fd, address, address.len().to_u32())?
+        let _ = Posix.listen(fd, 128)?
+        prepare(fd)?
+    } catch {
+        std.os.Errno { code } => { close(fd); fail std.os.Errno { code } }
+    }
+    fd
+}
+
+@derive(Copy)
+pub enum Dialled { Connected, Pending }
+
+/// Starts connecting to a socket address as `getaddrinfo` gives it. `fd` receives the socket.
+pub fn dial(address: [u8], mut fd: i32) -> Dialled needs { Posix } fails { std.os.Errno } {
+    if address.len() < 2 { fail std.os.Errno { code: ECONNREFUSED } }
+    fd = Posix.socket(address[1].to_i32(), SOCK_STREAM, 0)?
+    try {
+        prepare(fd)?
+        let _ = Posix.connect(fd, address, address.len().to_u32())?
+        .Connected
+    } catch {
+        std.os.Errno { code } => {
+            if code == EINPROGRESS { return .Pending }
+            close(fd)
+            fd = -1
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Sends small messages at once instead of collecting them.
+pub fn no_delay(fd: i32) needs { Posix } {
+    let on: i32 = 1
+    let _ = Posix.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, mut on, 4)
+}
+
+/// The result of a finished connection attempt; 0 means connected.
+pub fn socket_error(fd: i32) -> i32 needs { Posix } {
+    let value: i32 = 0
+    let len: u32 = 4
+    try { let _ = Posix.getsockopt(fd, SOL_SOCKET, SO_ERROR, mut value, mut len)? } catch {
+        std.os.Errno { code } => return code
+    }
+    value
+}
+
+/// Reads once and appends to `into`. `None` when nothing is available, 0 at the end.
+pub fn read_more(fd: i32, mut scratch: Vec<u8>, mut into: std.bytes.Bytes) -> Option<u64> needs { Posix } fails { std.os.Errno } {
+    let n = try { Posix.read(fd, mut scratch)?.to_u64() } catch {
+        std.os.Errno { code } if code == EAGAIN || code == EINTR => return .None
+        std.os.Errno { code } => fail std.os.Errno { code }
+    }
+    into.push_bytes(scratch.view_of()[0..n])
+    .Some(n)
+}
+
+/// Writes as much of `data` as fits and removes it from the front.
+pub fn write_some(fd: i32, mut data: std.bytes.Bytes) needs { Posix } fails { std.os.Errno } {
+    let sent: u64 = 0
+    let failed: i32 = 0
+    while sent < data.len() && failed == 0 {
+        try { sent += Posix.write(fd, data.view_range(sent, data.len()))?.to_u64() } catch {
+            std.os.Errno { code } => { if code != EINTR { failed = code } }
+        }
+    }
+    data.consume(sent)
+    if failed != 0 && failed != EAGAIN { fail std.os.Errno { code: failed } }
+}
+
+pub fn write_all(fd: i32, data: [u8]) needs { Posix } fails { std.os.Errno } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        try { sent += Posix.write(fd, data[sent..])?.to_u64() } catch {
+            std.os.Errno { code } => {
+                if code == EAGAIN { let _ = wait(fd, POLLOUT, -1) }
+                else if code != EINTR { fail std.os.Errno { code } }
+            }
+        }
+    }
+}
+
+/// Waits for one descriptor. False on timeout; -1 waits forever.
+pub fn wait(fd: i32, events: i16, timeout_ms: i32) -> bool needs { Posix } {
+    let fds: Vec<PollFd> = [PollFd { fd, events, revents: 0 }]
+    (Posix.poll(mut fds, 1, timeout_ms) ?? 0) > 0
+}
+
+const STOP_SIGNALS: [i32; 6] = [1, 2, 3, 15, 30, 31]
+
+/// Turns the signals that ask a program to stop into events of the returned queue, which becomes
+/// readable when one arrives. Must be called after forking: children don't inherit it.
+pub fn stop_queue() -> i32 needs { Posix } fails { std.os.Errno } {
+    let queue = Posix.kqueue()?
+    for number in STOP_SIGNALS {
+        let change: Vec<Kevent> = [Kevent { ident: number.to_u64(), filter: -6, flags: 1, fflags: 0, data: 0, udata: 0 }]
+        let _ = Posix.kevent(queue, change, 1, 0, 0, 0)?
+        // The queue still reports signals that are otherwise ignored.
+        let _ = Posix.signal(number, 1)
+    }
+    queue
+}
+
+/// Writing to a closed connection must be an error, not the end of the program.
+pub fn ignore_broken_pipes() needs { Posix } { let _ = Posix.signal(SIGPIPE, 1) }
+
+pub fn raise_descriptor_limit() needs { Posix } {
+    let limit = Limit { soft: 0, hard: 0 }
+    if Posix.getrlimit(RLIMIT_NOFILE, mut limit) == 0 {
+        limit.soft = std.num.min(limit.hard, 10240)
+        let _ = Posix.setrlimit(RLIMIT_NOFILE, limit)
+    }
+}
+
+/// `path` from the root of the file system.
+pub fn absolute(path: str) -> Option<str> needs { Posix } {
+    if path.len() == 0 { return .None }
+    if path.starts_with("/") { return .Some(path.clone()) }
+    let buffer: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let size = buffer.len()
+    if Posix.getcwd(mut buffer, size) == 0 { return .None }
+    let end = std.bytes.find_byte(buffer, 0, buffer.len(), 0)
+    let folder = std.text.from_utf8_slice(buffer.view_of()[0..end]) ?? ""
+    if folder.len() == 0 { return .None }
+    .Some(std.path.normalize("$folder/$path"))
+}

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+/// Parsing of `HOST[:PORT]` remote addresses.
+namespace address
+
+pub const DEFAULT_PORT: u16 = 5000
+const MAX_HOST_LEN: u64 = 255
+
+pub struct Address { pub host: str, pub port: u16 }
+pub struct Invalid { pub why: str }
+
+pub fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+fn is_space(c: u32) -> bool {
+    c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn valid_host(host: str) -> bool {
+    if host.len() == 0 || host.len() > MAX_HOST_LEN { return false }
+    for c in host.chars() { if is_control(c) || is_space(c) { return false } }
+    true
+}
+
+/// `text` without characters that could control a terminal.
+pub fn clean(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() { if is_control(c) { out.push("?") } else { out.push_scalar(c) } }
+    out
+}
+
+fn port_of(text: str) -> Option<u16> {
+    // The number parser would also take a sign.
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 0 && n <= std.u16.MAX { .Some(n.to_u16()) } else { .None }
+}
+
+/// Accepts `host`, `host:port`, `v6addr` and `[v6addr]:port`.
+pub fn parse(text: str) -> Address fails { Invalid } {
+    let shown = clean(text)
+    let host = text.clone()
+    let port = DEFAULT_PORT
+    let digits: Option<str> = .None
+    if text.starts_with("[") {
+        let end = text.find("]") catch { _ => fail Invalid { why: "missing ']' in \"$shown\"" } }
+        host = text[1..end].clone()
+        let tail = text[end + 1..text.len()].clone()
+        if tail.starts_with(":") { digits = .Some(tail[1..tail.len()].clone()) }
+        else if tail.len() > 0 { fail Invalid { why: "unexpected text after ']' in \"$shown\"" } }
+    } else if text.count(":") == 1 {
+        let colon = text.find(":") ?? 0
+        host = text[0..colon].clone()
+        digits = .Some(text[colon + 1..text.len()].clone())
+    } else if text.contains(":") {
+        // More than one colon can only be an IPv6 address.
+        let _ = std.sys.Ipv6Addr.parse(text) catch { _ => fail Invalid { why: "invalid port in \"$shown\"" } }
+    }
+    if !valid_host(host) { fail Invalid { why: "invalid host in \"$shown\"" } }
+    if digits is .Some(d) {
+        let .Some(n) = port_of(d) else { fail Invalid { why: "invalid port in \"$shown\"" } }
+        port = n
+    }
+    Address { host, port }
+}

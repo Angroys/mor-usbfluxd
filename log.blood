@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+/// Levelled logging to stderr and, for the background daemon, syslog.
+namespace log
+
+pub const FATAL: u32 = 0
+pub const ERROR: u32 = 1
+pub const WARNING: u32 = 2
+pub const NOTICE: u32 = 3
+pub const INFO: u32 = 4
+pub const DEBUG: u32 = 5
+
+const LOG_PID: i32 = 1
+const LOG_DAEMON: i32 = 24
+const LOG_CRIT: u32 = 2
+const LOG_DEBUG: u32 = 7
+
+@derive(Copy)
+pub struct Log {
+    pub level: u32
+    pub syslog: bool = false
+    pub stderr: bool = true
+}
+
+/// Whether messages of this level are written. Ask before building a message that costs time.
+pub fn Log.on(l: Log, level: u32) -> bool { level <= l.level }
+
+pub fn Log.open_syslog(mut l: Log) needs { posix.Posix } {
+    posix.Posix.openlog(c"mor-usbfluxd", LOG_PID, LOG_DAEMON)
+    l.syslog = true
+}
+
+pub fn Log.write(l: Log, level: u32, text: str) needs { posix.Posix } {
+    if !l.on(level) { return }
+    // Names in messages can come from other machines.
+    let line = address.clean(text)
+    if l.stderr { posix.write_all(2, "[$level] $line\n") ?? () }
+    if l.syslog {
+        let priority = std.num.min(LOG_CRIT + level, LOG_DEBUG).to_i32()
+        provide { std.mem.Arena } {
+            posix.Posix.syslog(priority, c"%s", posix.c_text(line) ?? c"(invalid message)")
+        }
+    }
+}

@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+/// XML property lists. The parser treats its input as hostile: nesting is limited, entities
+/// declared in the document are never expanded, and anything unexpected refuses the document.
+namespace plist
+
+pub enum Value {
+    Text(str)
+    Uint(u64)
+    /// Always below zero.
+    Negative(i64)
+    Bool(bool)
+    Data(Vec<u8>)
+    /// Checked but kept as written; the daemon only passes these on.
+    Real(str)
+    Date(str)
+    List(Vec<Value>)
+    Table(Dict)
+}
+
+/// Entries in the order they were added.
+pub struct Dict {
+    pub keys: Vec<str>
+    pub values: Vec<Value>
+}
+
+@derive(Copy)
+pub struct Bad {}
+
+/// Nesting limit, so hostile input cannot exhaust the stack.
+const MAX_DEPTH: u64 = 128
+
+pub fn Dict.new() -> Dict { Dict { keys: [], values: [] } }
+
+fn Dict.at(d: Dict, key: str) -> Option<u64> {
+    for i in 0..d.keys.len() { if d.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Adds or replaces an entry.
+pub fn Dict.insert(mut d: Dict, key: str, move value: Value) {
+    if d.at(key) is .Some(i) { d.values[i] = move value } else {
+        d.keys.push(key.clone())
+        d.values.push(move value)
+    }
+}
+
+pub fn Dict.text(mut d: Dict, key: str, value: str) { d.insert(key, .Text(value.clone())) }
+pub fn Dict.number(mut d: Dict, key: str, value: u64) { d.insert(key, .Uint(value)) }
+
+pub fn Dict.get(d: Dict, key: str) -> Option<view Value> {
+    if d.at(key) is .Some(i) { d.values.get_view(i) } else { .None }
+}
+
+pub fn Dict.get_text(d: Dict, key: str) -> Option<str> {
+    if d.get(key) is .Some(v) { if v is .Text(t) { return .Some(t.clone()) } }
+    .None
+}
+
+pub fn Dict.get_u64(d: Dict, key: str) -> Option<u64> {
+    if d.get(key) is .Some(v) { if v is .Uint(n) { return .Some(n) } }
+    .None
+}
+
+pub fn Dict.get_u32(d: Dict, key: str) -> Option<u32> {
+    let n = d.get_u64(key)?
+    if n <= std.u32.MAX { .Some(n.to_u32()) } else { .None }
+}
+
+pub fn Dict.get_u16(d: Dict, key: str) -> Option<u16> {
+    let n = d.get_u64(key)?
+    if n <= std.u16.MAX { .Some(n.to_u16()) } else { .None }
+}
+
+/// The text at `outer`.`key`.
+pub fn Dict.nested_text(d: Dict, outer: str, key: str) -> Option<str> {
+    if d.get(outer) is .Some(v) { if v is .Table(inner) { return inner.get_text(key) } }
+    .None
+}
+
+// ---- Reading ----
+
+struct Reader { scan: xml.Scanner }
+
+fn is_space(b: [u8]) -> bool {
+    for c in b { if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false } }
+    true
+}
+
+/// The next token, or `None` at the end of the document.
+fn Reader.token(mut r: Reader) -> Option<xml.Token> fails { Bad } {
+    let step = try { r.scan.next()? } catch { _ => fail Bad {} }
+    match step {
+        .Token(token) => .Some(token)
+        .NeedMore => fail Bad {}
+        .Eof => .None
+    }
+}
+
+/// The next tag. Only white space, comments and declarations may come before it.
+fn Reader.tag(mut r: Reader) -> Option<xml.Token> fails { Bad } {
+    while r.token()? is .Some(t) {
+        match t.kind {
+            .StartTag | .EndTag | .EmptyTag => return .Some(t)
+            .Text => { if !is_space(t.content(r.scan.buffer())) { fail Bad {} } }
+            .Cdata => fail Bad {}
+            .Comment | .Pi | .Declaration => {}
+        }
+    }
+    .None
+}
+
+fn Reader.name(r: Reader, t: xml.Token) -> str fails { Bad } {
+    std.text.from_utf8_slice(t.local(r.scan.buffer())) catch { _ => fail Bad {} }
+}
+
+/// Text up to the end tag of the element `t` started.
+fn Reader.content(mut r: Reader, t: xml.Token, name: str, cdata: bool) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    if t.kind is .StartTag {
+        while true {
+            let .Some(next) = r.token()? else { fail Bad {} }
+            match next.kind {
+                .Text => unescape(next.content(r.scan.buffer()), mut out)?
+                .Cdata => {
+                    if !cdata { fail Bad {} }
+                    out.push_bytes(next.content(r.scan.buffer()))
+                }
+                .EndTag => {
+                    if r.name(next)? != name { fail Bad {} }
+                    break
+                }
+                .StartTag | .EmptyTag => fail Bad {}
+                .Comment | .Pi | .Declaration => {}
+            }
+        }
+    }
+    out.to_str() catch { _ => fail Bad {} }
+}
+
+/// Resolves character references and the five predefined entities. Others stand for nothing.
+fn unescape(raw: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    let at: u64 = 0
+    while at < raw.len() {
+        let amp = std.bytes.find_byte(raw, at, raw.len(), '&')
+        out.push_bytes(raw[at..amp])
+        if amp == raw.len() { return }
+        let end = std.bytes.find_byte(raw, amp, raw.len(), ';')
+        if end == raw.len() { fail Bad {} }
+        let name = std.text.from_utf8_slice(raw[amp + 1..end]) catch { _ => fail Bad {} }
+        if name == "amp" { out.push_byte('&') }
+        else if name == "lt" { out.push_byte('<') }
+        else if name == "gt" { out.push_byte('>') }
+        else if name == "quot" { out.push_byte('"') }
+        else if name == "apos" { out.push_byte('\'') }
+        else if name.starts_with("#") {
+            let hex = name.starts_with("#x")
+            let digits = raw[amp + (if hex { 3 } else { 2 })..end]
+            let from: u64 = 0
+            let c = std.bytes.parse_u64(digits, if hex { 16 } else { 10 }, mut from) catch { _ => fail Bad {} }
+            if from != digits.len() || !valid_char(c) { fail Bad {} }
+            let _ = out.push_scalar(c.to_u32())
+        }
+        else if name.len() == 0 { fail Bad {} }
+        at = end + 1
+    }
+}
+
+/// Whether XML 1.0 allows the character.
+fn valid_char(c: u64) -> bool {
+    c == 9 || c == 10 || c == 13 || (c >= 0x20 && c < 0xd800) || (c >= 0xe000 && c < 0xfffe) || (c >= 0x10000 && c <= 0x10ffff)
+}
+
+fn integer(text: str) -> Value fails { Bad } {
+    let b: [u8] = text
+    let negative = text.starts_with("-")
+    let hex = text.starts_with("0x")
+    let from: u64 = if hex { 2 } else if negative || text.starts_with("+") { 1 } else { 0 }
+    if from == b.len() { fail Bad {} }
+    let n = std.bytes.parse_u64(b, if hex { 16 } else { 10 }, mut from) catch { _ => fail Bad {} }
+    if from != b.len() { fail Bad {} }
+    if !negative || n == 0 { return .Uint(n) }
+    if n > 1 << 63 { fail Bad {} }
+    .Negative(0u64.wrapping_sub(n).to_i64())
+}
+
+fn is_date(text: str) -> bool {
+    let shape = "0000-00-00T00:00:00Z"
+    if text.len() != shape.len() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let want = shape.byte(i)
+        if want == '0' { if c < '0' || c > '9' { return false } } else if c != want { return false }
+    }
+    true
+}
+
+fn data(text: str) -> Vec<u8> fails { Bad } {
+    let compact = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { compact.push_byte(c) }
+    }
+    std.enc.base64_decode_vec(compact, .Standard) catch { _ => fail Bad {} }
+}
+
+fn Reader.value(mut r: Reader, t: xml.Token, depth: u64) -> Value fails { Bad } {
+    if t.kind is .EndTag { fail Bad {} }
+    let name = r.name(t)?
+    if name == "dict" { return .Table(r.dict(t, depth)?) }
+    if name == "array" {
+        if depth >= MAX_DEPTH { fail Bad {} }
+        let items: Vec<Value> = []
+        while t.kind is .StartTag {
+            let .Some(next) = r.tag()? else { fail Bad {} }
+            if next.kind is .EndTag {
+                if r.name(next)? != name { fail Bad {} }
+                break
+            }
+            items.push(r.value(next, depth + 1)?)
+        }
+        return .List(move items)
+    }
+    let text = r.content(t, name, name == "string")?
+    if name == "string" { return .Text(move text) }
+    if name == "integer" { return integer(text)? }
+    if name == "true" { return .Bool(true) }
+    if name == "false" { return .Bool(false) }
+    if name == "data" { return .Data(data(text)?) }
+    if name == "real" {
+        let _ = std.num.parse_f64(text) catch { _ => fail Bad {} }
+        return .Real(move text)
+    }
+    if name == "date" && is_date(text) { return .Date(move text) }
+    fail Bad {}
+}
+
+fn Reader.dict(mut r: Reader, t: xml.Token, depth: u64) -> Dict fails { Bad } {
+    if depth >= MAX_DEPTH { fail Bad {} }
+    let out = Dict.new()
+    while t.kind is .StartTag {
+        let .Some(next) = r.tag()? else { fail Bad {} }
+        let name = r.name(next)?
+        if next.kind is .EndTag {
+            if name != "dict" { fail Bad {} }
+            break
+        }
+        if name != "key" { fail Bad {} }
+        let key = r.content(next, name, true)?
+        let .Some(item) = r.tag()? else { fail Bad {} }
+        out.insert(key, r.value(item, depth + 1)?)
+    }
+    out
+}
+
+/// Parses an XML property list whose root is a dictionary.
+pub fn parse(payload: [u8]) -> Option<Dict> {
+    // libusbmuxd implementations may include a trailing NUL.
+    let end = payload.len()
+    while end > 0 && payload[end - 1] == 0 { end -= 1 }
+    if end == 0 { return .None }
+    let r = Reader { scan: xml.Scanner.new() }
+    r.scan.push(payload[0..end])
+    r.scan.finish()
+    try { .Some(r.document()?) } catch { Bad {} => .None }
+}
+
+fn Reader.document(mut r: Reader) -> Dict fails { Bad } {
+    let .Some(first) = r.tag()? else { fail Bad {} }
+    let wrapped = r.name(first)? == "plist"
+    let root = if wrapped {
+        if !(first.kind is .StartTag) { fail Bad {} }
+        let .Some(t) = r.tag()? else { fail Bad {} }
+        t
+    } else { first }
+    if r.name(root)? != "dict" || root.kind is .EndTag { fail Bad {} }
+    let out = r.dict(root, 0)?
+    if wrapped {
+        let .Some(last) = r.tag()? else { fail Bad {} }
+        if !(last.kind is .EndTag) || r.name(last)? != "plist" { fail Bad {} }
+    }
+    if r.tag()? is .Some(_) { fail Bad {} }
+    out
+}
+
+// ---- Writing ----
+
+const HEADER: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+"""
+
+fn indent(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_byte('\t') }
+}
+
+fn element(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_str("<$name>")
+    xml.escape_text(mut out, text)
+    out.push_str("</$name>")
+}
+
+fn Value.write(v: Value, mut out: std.bytes.Bytes, depth: u64) {
+    match v {
+        .Text(t) => element(mut out, "string", t)
+        .Uint(n) => element(mut out, "integer", "$n")
+        .Negative(n) => element(mut out, "integer", "$n")
+        .Bool(b) => out.push_str(if b { "<true/>" } else { "<false/>" })
+        .Data(d) => element(mut out, "data", std.enc.base64_str(d, .Standard))
+        .Real(t) => element(mut out, "real", t)
+        .Date(t) => element(mut out, "date", t)
+        .List(items) => {
+            if items.len() == 0 {
+                out.push_str("<array/>")
+                return
+            }
+            out.push_str("<array>")
+            for item in items {
+                indent(mut out, depth + 1)
+                item.write(mut out, depth + 1)
+            }
+            indent(mut out, depth)
+            out.push_str("</array>")
+        }
+        .Table(d) => d.write(mut out, depth)
+    }
+}
+
+fn Dict.write(d: Dict, mut out: std.bytes.Bytes, depth: u64) {
+    if d.keys.len() == 0 {
+        out.push_str("<dict/>")
+        return
+    }
+    out.push_str("<dict>")
+    for i in 0..d.keys.len() {
+        indent(mut out, depth + 1)
+        element(mut out, "key", d.keys[i])
+        indent(mut out, depth + 1)
+        d.values[i].write(mut out, depth + 1)
+    }
+    indent(mut out, depth)
+    out.push_str("</dict>")
+}
+
+/// Appends `d` as an XML property list.
+pub fn Dict.encode(d: Dict, mut out: std.bytes.Bytes) {
+    out.push_str(HEADER)
+    out.push_byte('\n')
+    d.write(mut out, 0)
+    out.push_str("\n</plist>")
+}

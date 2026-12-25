@@ -1,0 +1,8 @@
+#!/bin/bash
+g="$(git rev-parse --git-common-dir)/guard.sh"; [ -x "$g" ] || g="$(git rev-parse --show-toplevel)/scripts/guard.sh"
+z=0000000000000000000000000000000000000000
+while read -r _ local remote_ref _; do
+  [ "$local" = "$z" ] && continue
+  [ "$remote_ref" = refs/heads/main ] && { echo "guard: push to a branch and open a pull request instead of pushing to main" >&2; exit 1; }
+  "$g" range "$local --not --remotes=origin" || exit 1
+done

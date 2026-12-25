@@ -1,0 +1,3 @@
+#!/bin/bash
+g="$(git rev-parse --git-common-dir)/guard.sh"; [ -x "$g" ] || g="$(git rev-parse --show-toplevel)/scripts/guard.sh"
+exec "$g" staged
