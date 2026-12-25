@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+/// Name resolution and discovery of `_remote-mobdev._tcp` services through the system's DNS-SD
+/// API, without threads: every query has a descriptor that the event loop polls.
+///
+/// The callbacks only copy what they are given into a buffer that belongs to the query and is
+/// allocated by C, so its address stays valid. A record that doesn't fit is dropped.
+namespace dns
+
+pub extern service Sd {
+    fn browse(mut service: u64, flags: u32, interface: u32, kind: std.ffi.CStr, domain: std.ffi.CStr, callback: std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u64, u64)>, context: u64) -> i32 = "DNSServiceBrowse"
+    fn resolve(mut service: u64, flags: u32, interface: u32, name: std.ffi.CStr, kind: std.ffi.CStr, domain: std.ffi.CStr, callback: std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u16, u16, u64, u64)>, context: u64) -> i32 = "DNSServiceResolve"
+    fn addresses(mut service: u64, flags: u32, interface: u32, protocol: u32, host: std.ffi.CStr, callback: std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u32, u64)>, context: u64) -> i32 = "DNSServiceGetAddrInfo"
+    fn socket_of(service: u64) -> i32 = "DNSServiceRefSockFD"
+    fn process(service: u64) -> i32 = "DNSServiceProcessResult"
+    fn deallocate(service: u64) = "DNSServiceRefDeallocate"
+    @c_symbol("usbfluxd_on_browse") fn on_browse() -> std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u64, u64)>
+    @c_symbol("usbfluxd_on_resolve") fn on_resolve() -> std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u16, u16, u64, u64)>
+    @c_symbol("usbfluxd_on_address") fn on_address() -> std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u32, u64)>
+
+    fn getaddrinfo(host: std.ffi.CStr, port: u64, @ptr hints: [u8], mut found: u64) -> i32 = "getaddrinfo"
+    fn freeaddrinfo(found: u64) = "freeaddrinfo"
+}
+
+/// Memory that C code holds on to.
+pub extern service Memory {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn release(address: u64) = "free"
+    fn load(@ptr mut into: [u8], from: u64, count: u64) -> u64 = "memcpy"
+    fn store(into: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy"
+}
+
+pub const FLAG_MORE: u32 = 0x1
+pub const FLAG_ADD: u32 = 0x2
+/// Also report that a name has no address.
+const FLAG_INTERMEDIATES: u32 = 0x1000
+const IPV4_AND_IPV6: u32 = 3
+const AI_NUMERICHOST: u32 = 4
+const HEAD: u64 = 8
+const ROOM: u64 = 0x1_0000
+const ADDRINFO_SIZE: u64 = 48
+/// Longest text DNS-SD passes, including its NUL.
+const MAX_TEXT: u64 = 1009
+
+/// A running DNS-SD operation. Must be closed.
+@derive(Copy)
+pub struct Query {
+    service: u64
+    pub fd: i32
+    buffer: u64
+}
+
+@derive(Copy)
+pub struct Failed { pub code: i32 }
+
+fn load(from: u64, count: u64) -> Vec<u8> needs { Memory } {
+    let out: Vec<u8> = Vec.filled<u8>(count, 0)
+    if count > 0 { let _ = Memory.load(mut out, from, count) }
+    out
+}
+
+fn used(buffer: u64) -> u64 needs { Memory } { (proto.u32_at(load(buffer, 4), 0) ?? 0).to_u64() }
+
+fn set_used(buffer: u64, n: u64) needs { Memory } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(n.to_u32())
+    let _ = Memory.store(buffer, b, 4)
+}
+
+/// Adds a record of `head` followed by the texts, each with its NUL.
+fn append(buffer: u64, head: std.bytes.Bytes) needs { Memory } {
+    let at = used(buffer)
+    let record = std.bytes.Bytes.new()
+    record.push_u32_le(head.len().to_u32())
+    record.push_bytes(head)
+    if HEAD + at + record.len() > ROOM { return }
+    let _ = Memory.store(buffer + HEAD + at, record, record.len())
+    set_used(buffer, at + record.len())
+}
+
+fn push_text(mut out: std.bytes.Bytes, address: u64) needs { Memory } {
+    // Read byte by byte: nothing past the NUL may be touched.
+    for i in 0..MAX_TEXT {
+        if address == 0 { break }
+        let c = load(address + i, 1)[0]
+        if c == 0 { break }
+        out.push_byte(c)
+    }
+    out.push_byte(0)
+}
+
+@c_fn("usbfluxd_on_browse")
+priv fn on_browse(_service: u64, flags: u32, interface: u32, error: i32, name: u64, _kind: u64, domain: u64, context: u64) {
+    provide { Memory } {
+        if error != 0 { return }
+        let r = std.bytes.Bytes.new()
+        r.push_u32_le(flags)
+        r.push_u32_le(interface)
+        push_text(mut r, name)
+        push_text(mut r, domain)
+        append(context, r)
+    }
+}
+
+@c_fn("usbfluxd_on_resolve")
+priv fn on_resolve(_service: u64, _flags: u32, _interface: u32, error: i32, _name: u64, host: u64, port: u16, _text_len: u16, _text: u64, context: u64) {
+    provide { Memory } {
+        if error != 0 { return }
+        let r = std.bytes.Bytes.new()
+        // DNS-SD gives the port in network byte order.
+        r.push_u16_le(port.swap_bytes())
+        push_text(mut r, host)
+        append(context, r)
+    }
+}
+
+@c_fn("usbfluxd_on_address")
+priv fn on_address(_service: u64, flags: u32, _interface: u32, error: i32, _host: u64, address: u64, _ttl: u32, context: u64) {
+    provide { Memory } {
+        let r = std.bytes.Bytes.new()
+        r.push_u32_le(flags)
+        // Socket addresses start with their length.
+        if error == 0 && address != 0 { r.push_bytes(load(address, load(address, 1)[0].to_u64())) }
+        append(context, r)
+    }
+}
+
+fn start(run: (mut u64, u64) -> i32) -> Query needs { Sd, Memory } fails { Failed } {
+    let buffer = Memory.malloc(ROOM)
+    if buffer == 0 { fail Failed { code: -65539 } }
+    set_used(buffer, 0)
+    let service: u64 = 0
+    let code = run(mut service, buffer)
+    if code != 0 {
+        Memory.release(buffer)
+        fail Failed { code }
+    }
+    Query { service, fd: Sd.socket_of(service), buffer }
+}
+
+/// Looks for remotes that announce themselves.
+pub fn browse() -> Query needs { Sd, Memory } fails { Failed } {
+    start({ mut service, buffer => Sd.browse(mut service, 0, 0, c"_remote-mobdev._tcp", c"local", Sd.on_browse(), buffer) })?
+}
+
+/// Asks for the host and port of a service.
+pub fn resolve(f: Found) -> Query needs { Sd, Memory } fails { Failed } {
+    provide { std.mem.Arena } {
+        let name = posix.c_text(f.name) catch { std.os.Errno { code } => fail Failed { code } }
+        let domain = posix.c_text(f.domain) catch { std.os.Errno { code } => fail Failed { code } }
+        start({ mut service, buffer => Sd.resolve(mut service, 0, f.interface, name, c"_remote-mobdev._tcp", domain, Sd.on_resolve(), buffer) })?
+    }
+}
+
+/// Asks for the addresses of a host name.
+pub fn addresses(host: str) -> Query needs { Sd, Memory } fails { Failed } {
+    provide { std.mem.Arena } {
+        let name = posix.c_text(host) catch { std.os.Errno { code } => fail Failed { code } }
+        start({ mut service, buffer => Sd.addresses(mut service, FLAG_INTERMEDIATES, 0, IPV4_AND_IPV6, name, Sd.on_address(), buffer) })?
+    }
+}
+
+/// The socket addresses of a numeric host, or none if it is a name.
+pub fn literal(host: str) -> Vec<Vec<u8>> needs { Sd, Memory } {
+    let out: Vec<Vec<u8>> = []
+    let hints = std.bytes.Bytes.zeroed(ADDRINFO_SIZE)
+    hints.put_u32_le(0, AI_NUMERICHOST)
+    hints.put_u32_le(8, 1)
+    let found: u64 = 0
+    let code = provide { std.mem.Arena } {
+        try { Sd.getaddrinfo(posix.c_text(host)?, 0, hints, mut found) } catch { std.os.Errno { .. } => 1 }
+    }
+    if code == 0 && found != 0 {
+        let info = load(found, ADDRINFO_SIZE)
+        let len = proto.u32_at(info, 16) ?? 0
+        let low = proto.u32_at(info, 32) ?? 0
+        let high = proto.u32_at(info, 36) ?? 0
+        out.push(load(low.to_u64() | (high.to_u64() << 32), len.to_u64()))
+        Sd.freeaddrinfo(found)
+    }
+    out
+}
+
+/// Takes the results of a query whose descriptor is readable.
+pub fn Query.results(q: Query) -> Vec<Vec<u8>> needs { Sd, Memory } fails { Failed } {
+    let code = Sd.process(q.service)
+    if code != 0 { fail Failed { code } }
+    let out: Vec<Vec<u8>> = []
+    let end = used(q.buffer)
+    let at: u64 = 0
+    while at + 4 <= end {
+        let len = (proto.u32_at(load(q.buffer + HEAD + at, 4), 0) ?? 0).to_u64()
+        out.push(load(q.buffer + HEAD + at + 4, len))
+        at += 4 + len
+    }
+    set_used(q.buffer, 0)
+    out
+}
+
+pub fn Query.close(q: Query) needs { Sd, Memory } {
+    // Also closes the descriptor.
+    Sd.deallocate(q.service)
+    Memory.release(q.buffer)
+}
+
+/// A service that appeared or went away.
+pub struct Found {
+    pub added: bool
+    pub interface: u32
+    pub name: str
+    pub domain: str
+}
+
+/// The NUL-terminated text at `at`, which moves past it.
+fn text_at(record: Vec<u8>, mut at: u64) -> str {
+    let end = std.bytes.find_byte(record, at, record.len(), 0)
+    let text = std.text.from_utf8_lossy(record.view_of()[at..end])
+    at = std.num.min(end + 1, record.len())
+    text
+}
+
+pub fn found(record: Vec<u8>) -> Option<Found> {
+    let flags = proto.u32_at(record, 0)?
+    let interface = proto.u32_at(record, 4)?
+    let at: u64 = 8
+    let name = text_at(record, mut at)
+    let domain = text_at(record, mut at)
+    .Some(Found { added: flags & FLAG_ADD != 0, interface, name, domain })
+}
+
+/// The host and port in the answer to `resolve`.
+pub fn target(record: Vec<u8>) -> Option<address.Address> {
+    let port = proto.u16_at(record, 0)?
+    let at: u64 = 2
+    let host = text_at(record, mut at)
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    if end == 0 || port == 0 { return .None }
+    .Some(address.Address { host: host[0..end].clone(), port })
+}
