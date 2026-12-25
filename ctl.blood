@@ -1,55 +1,65 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
-/// Port of usbfluxctl: manages the instances of a running usbfluxd-blood.
+//
+// Derived from usbfluxd's usbfluxctl.c, by Nikias Bassen.
+/// The control tool: manages the instances of a running usbfluxd.
 namespace usbfluxctl
 
 const SYSTEM_SOCKET: str = "/var/run/usbmuxd"
-
-const USAGE: str = """
-usage: usbfluxctl-blood [--socket PATH] COMMAND
-  add HOSTADDR[:PORT]   connect to a remote usbmuxd
-  del HOSTADDR[:PORT]   disconnect from a remote usbmuxd
-  list [xml]            show instances and their devices
-  devices [xml]         show attached devices (works with any usbmuxd)
-  listeners             show clients listening for devices, as XML
-"""
-
-/// Large enough for the longest reply the daemon will send.
+/// The original formats its requests in a buffer of this size, including a NUL.
+const REQUEST_SIZE: u64 = 256
+/// Larger replies are refused. The daemon does not send any.
 const MAX_REPLY: u64 = 0x80_0000
-const TIMEOUT: u64 = 30_000
 
-struct Failed { why: str }
-
-fn query(socket: str, request: plist.Dict) -> plist.Dict needs { posix.Posix } fails { Failed } {
+/// Sends a request and returns the reply, or reports what went wrong.
+fn query(socket: str, request: str) -> Option<plist.Dict> needs { posix.Posix } {
     let fd = try { posix.connect_unix(socket)? } catch {
-        std.os.Errno { code } => fail Failed { why: "Failed to connect to usbmuxd socket $socket: ${posix.error_text(code)}" }
+        std.os.Errno { .. } => {
+            complain("Failed to connect to usbmuxd socket.")
+            return .None
+        }
     }
     defer posix.close(fd)
-    let packet = try { exchange(fd, request)? } catch {
-        std.os.Errno { code } => fail Failed { why: "Failed to communicate with $socket: ${posix.error_text(code)}" }
-        proto.BadLength { why } => fail Failed { why }
-        Failed { why } => fail Failed { why }
+    try { posix.write_all(fd, proto.encode(1, proto.MSG_PLIST, 0, request))? } catch {
+        std.os.Errno { .. } => {
+            complain("Failed to send request")
+            return .None
+        }
     }
-    if packet.message != proto.MSG_PLIST { fail Failed { why: "Unexpected message type ${packet.message} received" } }
-    let .Some(reply) = plist.parse(packet.payload) else { fail Failed { why: "Failed to parse plist from response" } }
+    let input = std.bytes.Bytes.new()
+    receive(fd, mut input, proto.HEADER_LEN)
+    if input.len() < proto.HEADER_LEN {
+        complain("Didn't receive as much data as we need")
+        return .None
+    }
+    let head = input.view_of()
+    let (length, version) = (proto.u32_at(head, 0) ?? 0, proto.u32_at(head, 4) ?? 0)
+    let (message, tag) = (proto.u32_at(head, 8) ?? 0, proto.u32_at(head, 12) ?? 0)
+    if version != 1 || message != proto.MSG_PLIST || tag != 0 {
+        complain("Unexpected version ($version) or message ($message) received.")
+        return .None
+    }
+    let whole = length.to_u64()
+    if whole >= proto.HEADER_LEN && whole <= MAX_REPLY { receive(fd, mut input, whole) }
+    if whole < proto.HEADER_LEN || input.len() < whole {
+        complain("Failed to receive full payload")
+        return .None
+    }
+    let reply = plist.parse(input.view_range(proto.HEADER_LEN, whole))
+    if reply.is_none() { complain("Failed to parse plist from response") }
     reply
 }
 
-fn exchange(fd: i32, request: plist.Dict) -> proto.Packet needs { posix.Posix } fails { std.os.Errno, proto.BadLength, Failed } {
-    posix.write_all(fd, proto.encode_plist(0, request))?
-    let deadline = posix.now_ms() + TIMEOUT
-    let scratch: Vec<u8> = Vec.filled<u8>(0x1_0000, 0)
-    let input = std.bytes.Bytes.new()
-    while true {
-        if proto.take_packet(mut input, MAX_REPLY)? is .Some(packet) { return packet }
-        let now = posix.now_ms()
-        if now >= deadline { fail Failed { why: "Timed out waiting for a reply" } }
-        if !posix.wait(fd, posix.POLLIN, (deadline - now).to_i32()) { continue }
-        if posix.read_more(fd, mut scratch, mut input)? is .Some(n) && n == 0 {
-            fail Failed { why: "Connection closed before a full reply was received" }
-        }
+/// Reads until `into` has `want` bytes or the connection ends.
+fn receive(fd: i32, mut into: std.bytes.Bytes, want: u64) needs { posix.Posix } {
+    while into.len() < want {
+        let scratch: Vec<u8> = Vec.filled<u8>(std.num.min(want - into.len(), 0x1_0000), 0)
+        let got = posix.read_more(fd, mut scratch, mut into) ?? .Some(0)
+        if got is .Some(n) { if n == 0 { return } } else { let _ = posix.wait(fd, posix.POLLIN, -1) }
     }
-    fail Failed { why: "Timed out waiting for a reply" }
 }
+
+fn print(text: str) needs { posix.Posix } { posix.write_all(1, text) ?? () }
+fn complain(text: str) needs { posix.Posix } { posix.write_all(2, "$text\n") ?? () }
 
 fn xml_text(d: plist.Dict) -> str {
     let out = std.bytes.Bytes.new()
@@ -58,103 +68,70 @@ fn xml_text(d: plist.Dict) -> str {
     out.into_str_lossy()
 }
 
-fn list_text(reply: plist.Dict) -> Option<str> {
-    let instances = if reply.get("Instances") is .Some(v) { if v is .Table(t) { t.clone() } else { return .None } } else { return .None }
+fn list_text(reply: plist.Dict) -> str {
     let out: str = ""
+    let .Some(instances) = reply.table("Instances") else { return out }
     for i in 0..instances.keys.len() {
-        if instances.values[i] is .Table(instance) {
-            let local = if instance.get("IsUnix") is .Some(v) { v is .Bool(b) && b } else { false }
-            let name = if local { "Local" } else { "${address.clean(instance.get_text("Host") ?? "?")}:${instance.get_u16("Port") ?? 0}" }
-            let count: u64 = 0
-            let lines: str = ""
-            if instance.get("Devices") is .Some(v) {
-                if v is .List(devices) {
-                    count = devices.len()
-                    for d in devices { if d is .Text(serial) { lines.push("\t${address.clean(serial)}\n") } }
-                }
-            }
-            out.push("${address.clean(instances.keys[i])}: $name ($count)\n$lines")
+        let entry = if instances.values[i] is .Table(t) { t.clone() } else { plist.Dict.new() }
+        let local = if entry.get("IsUnix") is .Some(v) { v is .Bool(b) && b } else { false }
+        let name = if local { "Local" } else {
+            "${address.clean(entry.get_text("Host") ?? "(null)")}:${proto.low_u16(entry.number_or("Port", 0) ?? 0)}"
         }
-    }
-    .Some(move out)
-}
-
-fn devices_text(reply: plist.Dict) -> Option<str> {
-    let out: str = ""
-    if reply.get("DeviceList") is .Some(v) {
-        if v is .List(devices) {
-            for d in devices {
-                if d is .Table(device) {
-                    out.push("${server.hex_id(device.get_u32("DeviceID") ?? 0)}\t${address.clean(proto.serial(device) ?? "?")}\n")
-                }
+        let count: u64 = 0
+        let lines: str = ""
+        if entry.get("Devices") is .Some(v) {
+            if v is .List(devices) {
+                count = devices.len()
+                for d in devices { lines.push("\t${if d is .Text(serial) { address.clean(serial) } else { "(null)" }}\n") }
             }
-            return .Some(move out)
         }
+        out.push("${address.clean(instances.keys[i])}: $name ($count)\n$lines")
     }
-    .None
+    out
 }
 
-fn print(text: str) needs { posix.Posix } fails { Failed } {
-    posix.write_all(1, text) catch { std.os.Errno { code } => fail Failed { why: "Cannot write: ${posix.error_text(code)}" } }
+/// The text of an AddInstance or RemoveInstance request, unescaped and cut off like the original's.
+fn change_request(kind: str, target: str) -> str {
+    let a = address.parse(target)
+    let text = "<plist version=\"1.0\"><dict><key>MessageType</key><string>$kind</string><key>HostAddress</key><string>${a.host}</string><key>PortNumber</key><integer>${a.port}</integer></dict></plist>"
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), REQUEST_SIZE - 1)])
 }
 
-/// Sends AddInstance or RemoveInstance; returns the daemon's result code.
-fn change(socket: str, kind: str, target: str) -> u32 needs { posix.Posix } fails { Failed } {
-    let a = address.parse(target) catch { address.Invalid { why } => fail Failed { why } }
-    let request = proto.message(kind)
-    request.text("HostAddress", a.host)
-    request.number("PortNumber", a.port.to_u64())
-    let .Some(code) = query(socket, request)?.get_u32("Number") else { fail Failed { why: "Unexpected reply received" } }
-    code
+fn change(socket: str, adding: bool, target: str) -> i32 needs { posix.Posix } {
+    let .Some(reply) = query(socket, change_request(if adding { "AddInstance" } else { "RemoveInstance" }, target)) else { return -1 }
+    let result: i32 = -1
+    if reply.number_or("Number", 0) is .Some(n) { result = proto.low_u32(n).to_i32() }
+    if result == 0 {
+        print("SUCCESS\n")
+        return 0
+    }
+    let failed = "Failed to ${if adding { "add" } else { "remove" }} remote instance"
+    if result == 1 { complain("$failed. Make sure that usbfluxd is running.") }
+    else if adding && result == 2 { complain("$failed. Remote is already present.") }
+    else if result == (if adding { 3 } else { 2 }) { complain("$failed. Make sure the remote address and/or port is correct.") }
+    else { complain("$failed (Error code $result)") }
+    result
 }
 
-fn reason(adding: bool, code: u32) -> str {
-    if code == 1 { "Make sure that usbfluxd-blood is running." }
-    else if adding && code == 2 { "Remote is already present." }
-    else if (adding && code == 3) || (!adding && code == 2) { "Make sure the remote address and/or port is correct." }
-    else { "Error code $code" }
-}
+fn simple_request(kind: str) -> str { "<plist version=\"1.0\"><dict><key>MessageType</key><string>$kind</string></dict></plist>" }
 
-fn run(socket: str, args: Vec<str>) -> u8 needs { posix.Posix } fails { Failed } {
+fn run(program: str, socket: str, args: Vec<str>) -> i32 needs { posix.Posix } {
     let command = if args.len() > 0 { args[0].clone() } else { "" }
-    let xml = args.len() == 2 && args[1] == "xml"
-    if args.len() == 2 && (command == "add" || command == "del") {
-        let adding = command == "add"
-        let code = change(socket, if adding { "AddInstance" } else { "RemoveInstance" }, args[1])?
-        if code == 0 {
-            print("SUCCESS\n")?
-            return 0
-        }
-        let action = if adding { "add" } else { "remove" }
-        fail_with("Failed to $action remote instance. ${reason(adding, code)}")
-        return std.num.min(code, 255).to_u8()
+    if args.len() > 1 && (command == "add" || command == "del") { return change(socket, command == "add", args[1]) }
+    if command == "list" {
+        if query(socket, simple_request("Instances")) is .Some(reply) {
+            print(if args.len() > 1 && args[1] == "xml" { xml_text(reply) } else { list_text(reply) })
+        } else { complain("Failed to get list of instances.") }
+        // The original never reports success here.
+        return -1
     }
-    if command == "list" && (args.len() == 1 || xml) {
-        let reply = query(socket, proto.message("Instances"))?
-        let .Some(text) = list_text(reply) else { fail Failed { why: "Failed to get list of instances. Make sure that usbfluxd-blood is running." } }
-        print(if xml { xml_text(reply) } else { text })?
+    if command == "listeners" {
+        print(if query(socket, simple_request("ListListeners")) is .Some(reply) { xml_text(reply) } else { "uh\n" })
         return 0
     }
-    if command == "devices" && (args.len() == 1 || xml) {
-        let reply = query(socket, proto.message("ListDevices"))?
-        let .Some(text) = devices_text(reply) else { fail Failed { why: "Failed to get list of devices." } }
-        print(if xml { xml_text(reply) } else { text })?
-        return 0
-    }
-    if command == "listeners" && args.len() == 1 {
-        print(xml_text(query(socket, proto.message("ListListeners"))?))?
-        return 0
-    }
-    if args.len() == 1 && (command == "-h" || command == "--help") {
-        print("$USAGE\n")?
-        return 0
-    }
-    fail_with(USAGE)
-    2
-}
-
-fn fail_with(text: str) needs { posix.Posix } {
-    posix.write_all(2, "$text\n") ?? ()
+    print("usage: $program add HOSTADDR[:PORT]\n       $program del HOSTADDR[:PORT]\n       $program list [xml]\n")
+    -1
 }
 
 pub fn main() -> u8 {
@@ -162,35 +139,34 @@ pub fn main() -> u8 {
         posix.ignore_broken_pipes()
         let args = std.os.args()
         let socket = SYSTEM_SOCKET
-        if args.len() >= 2 && (args[0] == "-s" || args[0] == "--socket") {
+        if args.len() >= 2 && args[0] == "--socket" {
             socket = args[1].clone()
             args = args.slice(2, args.len())
         }
-        try { run(socket, args)? } catch {
-            Failed { why } => {
-                fail_with(why)
-                1
-            }
-        }
+        (run(posix.program_name(), socket, args) & 255).to_u8()
     }
 }
 
 test "lists are readable and cannot control the terminal" {
     let instance = plist.Dict.new()
     instance.text("Host", "box\u{1b}[2J")
-    instance.number("Port", 5000)
-    instance.insert("Devices", .List([.Text("A"), .Text("B\n")]))
+    instance.number("Port", 70000)
+    instance.insert("Devices", .List([.Text("A"), .Text("B\n"), .Bool(true)]))
     let local = plist.Dict.new()
     local.insert("IsUnix", .Bool(true))
     let all = plist.Dict.new()
     all.insert("0", .Table(move local))
     all.insert("1", .Table(move instance))
+    all.insert("2", .Bool(true))
     let reply = plist.Dict.new()
-    assert list_text(reply).is_none() && devices_text(reply).is_none()
+    assert list_text(reply) == ""
     reply.insert("Instances", .Table(move all))
-    assert (list_text(reply) ?? "") == "0: Local (0)\n1: box?[2J:5000 (2)\n\tA\n\tB?\n"
-    let device = plist.Dict.new()
-    device.number("DeviceID", 0x0100_0001)
-    reply.insert("DeviceList", .List([.Table(move device)]))
-    assert (devices_text(reply) ?? "") == "0x01000001\t?\n"
+    assert list_text(reply) == "0: Local (0)\n1: box?[2J:4464 (3)\n\tA\n\tB?\n\t(null)\n2: (null):0 (0)\n"
+}
+
+test "requests are cut off like the original's" {
+    let start = "<plist version=\"1.0\"><dict><key>MessageType</key><string>AddInstance</string><key>HostAddress</key><string>"
+    assert change_request("AddInstance", "a:7") == "${start}a</string><key>PortNumber</key><integer>7</integer></dict></plist>"
+    let long = change_request("AddInstance", "x".repeat(300))
+    assert long.len() == 255 && long.starts_with("${start}xxx")
 }

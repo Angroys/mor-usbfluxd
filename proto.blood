@@ -6,7 +6,8 @@
 /// The usbmuxd wire protocol. Everything here treats its input as hostile.
 namespace proto
 
-pub const VERSION: str = "0.1.0"
+/// The version of usbfluxd this is a copy of.
+pub const VERSION: str = "1.2.1"
 pub const HEADER_LEN: u64 = 16
 /// Longest message accepted from a client.
 pub const MAX_CLIENT_MESSAGE: u64 = 0x10000
@@ -36,7 +37,9 @@ pub struct Packet {
     pub payload: Vec<u8>
 }
 
-pub struct BadLength { pub why: str }
+/// A message whose claimed length is impossible.
+@derive(Copy)
+pub struct BadLength { pub length: u32 }
 
 pub fn u32_at(b: [u8], at: u64) -> Option<u32> {
     if at + 4 > b.len() { return .None }
@@ -54,8 +57,8 @@ pub fn take_packet(mut buffer: std.bytes.Bytes, max: u64) -> Option<Packet> fail
     if buffer.len() < HEADER_LEN { return .None }
     let head = buffer.view_of()
     let length = (u32_at(head, 0) ?? 0).to_u64()
-    if length < HEADER_LEN { fail BadLength { why: "message is too short ($length bytes)" } }
-    if length > max { fail BadLength { why: "message is too long ($length bytes)" } }
+    if length < HEADER_LEN { fail BadLength { length: length.to_u32() } }
+    if length > max { fail BadLength { length: length.to_u32() } }
     if buffer.len() < length { return .None }
     let payload: Vec<u8> = []
     payload.push_bytes(head[HEADER_LEN..length])
@@ -108,26 +111,33 @@ pub fn message(kind: str) -> plist.Dict {
     dict
 }
 
-/// A request identifying this program to another usbmuxd.
+/// A request to another usbmuxd.
 pub fn request(kind: str) -> plist.Dict {
-    let dict = message(kind)
-    dict.text("BundleID", "io.github.mor.usbfluxd")
-    dict.text("ClientVersionString", "usbfluxd-blood $VERSION")
-    dict.text("ProgName", "usbfluxd-blood")
+    let dict = plist.Dict.new()
+    dict.text("BundleID", "com.corellium.usbfluxd")
+    dict.text("ClientVersionString", "usbfluxd $VERSION")
+    dict.text("MessageType", kind)
+    dict.text("ProgName", "usbfluxd")
     dict.number("kLibUSBMuxVersion", 3)
     dict
 }
 
-pub fn serial(device: plist.Dict) -> Option<str> { device.nested_text("Properties", "SerialNumber") }
-
-/// The result code in a reply, or `None` if the packet is not a valid result.
-pub fn result_of(packet: Packet) -> Option<u32> {
-    if packet.message == MSG_RESULT { return u32_at(packet.payload, 0) }
-    if packet.message != MSG_PLIST { return .None }
-    let dict = plist.parse(packet.payload)?
-    if dict.get_text("MessageType")? != "Result" { return .None }
-    dict.get_u32("Number")
+pub fn serial(device: plist.Dict) -> Option<str> {
+    if device.table("Properties") is .Some(props) { props.get_text("SerialNumber") } else { .None }
 }
+
+/// The result code in a reply. The two odd values are the original's, which passes them on.
+pub fn result_of(packet: Packet) -> u32 {
+    let none: u32 = 0xbaad
+    if packet.message == MSG_RESULT { return u32_at(packet.payload, 0) ?? none }
+    if packet.message != MSG_PLIST { return none }
+    let .Some(dict) = plist.parse(packet.payload) else { return none }
+    if (dict.get_text("MessageType") ?? "") != "Result" { return none }
+    if dict.number_or("Number", 0xfeed) is .Some(n) { low_u32(n) } else { none }
+}
+
+pub fn low_u32(n: u64) -> u32 { (n & 0xffff_ffff).to_u32() }
+pub fn low_u16(n: u64) -> u16 { (n & 0xffff).to_u16() }
 
 /// Converts the payload of a binary connect request to its plist form. The port stays in network
 /// byte order, as in the plist protocol.
@@ -141,17 +151,18 @@ pub fn decode_connect(payload: [u8]) -> Option<plist.Dict> {
 }
 
 pub enum DeviceEvent {
-    Attached { id: u32, device: plist.Dict }
-    Detached(u32)
+    Attached { id: Option<u32>, device: plist.Dict }
+    Detached(Option<u32>)
 }
 
 /// Interprets a message sent by usbmuxd to a listener.
 pub fn device_event(packet: Packet) -> Option<DeviceEvent> {
     if packet.message == MSG_DEVICE_ADD { return decode_device_record(packet.payload) }
-    if packet.message == MSG_DEVICE_REMOVE { return .Some(.Detached(u32_at(packet.payload, 0)?)) }
+    if packet.message == MSG_DEVICE_REMOVE { return .Some(.Detached(.Some(u32_at(packet.payload, 0)?))) }
     if packet.message != MSG_PLIST { return .None }
     let dict = plist.parse(packet.payload)?
-    let id = dict.get_u32("DeviceID")?
+    // Only messages without an ID are told apart from those with a wrong one.
+    let id: Option<u32> = if dict.number_or("DeviceID", 0) is .Some(n) { .Some(low_u32(n)) } else { .None }
     let kind = dict.get_text("MessageType")?
     if kind == "Attached" { return .Some(.Attached { id, device: move dict }) }
     if kind == "Detached" { .Some(.Detached(id)) } else { .None }
@@ -175,12 +186,12 @@ fn decode_device_record(data: [u8]) -> Option<DeviceEvent> {
     let dict = message("Attached")
     dict.number("DeviceID", id.to_u64())
     dict.insert("Properties", .Table(move props))
-    .Some(.Attached { id, device: move dict })
+    .Some(.Attached { id: .Some(id), device: move dict })
 }
 
+/// If `Properties` is a single value, the original uses that for every property.
 fn property(device: plist.Dict, key: str) -> u64 {
-    if device.get("Properties") is .Some(v) { if v is .Table(props) { return props.get_u64(key) ?? 0 } }
-    0
+    if device.table("Properties") is .Some(props) { props.number_or(key, 0) ?? 0 } else { device.number_or("Properties", 0) ?? 0 }
 }
 
 pub fn encode_attached(proto: u32, id: u32, device: plist.Dict) -> std.bytes.Bytes {
@@ -188,12 +199,12 @@ pub fn encode_attached(proto: u32, id: u32, device: plist.Dict) -> std.bytes.Byt
     let out = encode(0, MSG_DEVICE_ADD, 0, "")
     out.push_u32_le(id)
     // The binary record has fixed-width fields, so wide values are truncated.
-    out.push_u16_le(property(device, "ProductID").to_u16())
-    let text = serial(device) ?? ""
+    out.push_u16_le(low_u16(property(device, "ProductID")))
+    let text = serial(device) ?? device.get_text("Properties") ?? ""
     let bytes: [u8] = text
     out.push_bytes(bytes[0..std.num.min(bytes.len(), SERIAL_LEN - 1)])
     out.resize(HEADER_LEN + 6 + SERIAL_LEN + 2, 0)
-    out.push_u32_le(property(device, "LocationID").to_u32())
+    out.push_u32_le(low_u32(property(device, "LocationID")))
     out.put_u32_le(0, out.len().to_u32())
     out
 }
@@ -206,11 +217,11 @@ pub fn encode_detached(proto: u32, id: u32) -> std.bytes.Bytes {
     } else { encode_number(0, MSG_DEVICE_REMOVE, 0, id) }
 }
 
-/// Device IDs seen by clients: the remote's ID in the top byte, the ID given by that remote's
-/// usbmuxd in the rest. Remote 0 is the local usbmuxd. IDs that need more than 24 bits cannot be
-/// mapped without ambiguity.
-pub fn map_id(remote: u32, id: u32) -> Option<u32> {
-    if id <= 0x00FF_FFFF { .Some((remote << 24) | id) } else { .None }
+/// Device IDs seen by clients: the remote's ID in the top byte, the low 24 bits of the ID given by
+/// that remote's usbmuxd in the rest. Remote 0 is the local usbmuxd. A message without an ID is
+/// about device 0.
+pub fn map_id(remote: u32, id: Option<u32>) -> u32 {
+    if id is .Some(n) { (remote << 24) | own_id(n) } else { 0 }
 }
 
 pub fn remote_of(id: u32) -> u32 { id >> 24 }

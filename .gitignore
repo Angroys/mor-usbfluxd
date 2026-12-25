@@ -1,5 +1,6 @@
-.env
-.env.*
+/usbfluxd-blood
+/usbfluxctl-blood
+/.blood/
+/build/
+__pycache__/
 .DS_Store
-*.log
-.blood/

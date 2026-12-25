@@ -33,7 +33,7 @@ pub const FLAG_MORE: u32 = 0x1
 pub const FLAG_ADD: u32 = 0x2
 /// Also report that a name has no address.
 const FLAG_INTERMEDIATES: u32 = 0x1000
-const IPV4_AND_IPV6: u32 = 3
+const IPV4: u32 = 1
 const AI_NUMERICHOST: u32 = 4
 const HEAD: u64 = 8
 const ROOM: u64 = 0x1_0000
@@ -155,15 +155,17 @@ pub fn resolve(f: Found) -> Query needs { Sd, Memory } fails { Failed } {
 pub fn addresses(host: str) -> Query needs { Sd, Memory } fails { Failed } {
     provide { std.mem.Arena } {
         let name = posix.c_text(host) catch { std.os.Errno { code } => fail Failed { code } }
-        start({ mut service, buffer => Sd.addresses(mut service, FLAG_INTERMEDIATES, 0, IPV4_AND_IPV6, name, Sd.on_address(), buffer) })?
+        start({ mut service, buffer => Sd.addresses(mut service, FLAG_INTERMEDIATES, 0, IPV4, name, Sd.on_address(), buffer) })?
     }
 }
 
-/// The socket addresses of a numeric host, or none if it is a name.
-pub fn literal(host: str) -> Vec<Vec<u8>> needs { Sd, Memory } {
-    let out: Vec<Vec<u8>> = []
+/// The socket address of a numeric IPv4 host, or none if it is a name.
+pub fn literal(host: str) -> Option<Vec<u8>> needs { Sd, Memory } {
+    let out: Option<Vec<u8>> = .None
     let hints = std.bytes.Bytes.zeroed(ADDRINFO_SIZE)
     hints.put_u32_le(0, AI_NUMERICHOST)
+    // AF_INET and SOCK_STREAM.
+    hints.put_u32_le(4, 2)
     hints.put_u32_le(8, 1)
     let found: u64 = 0
     let code = provide { std.mem.Arena } {
@@ -174,7 +176,7 @@ pub fn literal(host: str) -> Vec<Vec<u8>> needs { Sd, Memory } {
         let len = proto.u32_at(info, 16) ?? 0
         let low = proto.u32_at(info, 32) ?? 0
         let high = proto.u32_at(info, 36) ?? 0
-        out.push(load(low.to_u64() | (high.to_u64() << 32), len.to_u64()))
+        out = .Some(load(low.to_u64() | (high.to_u64() << 32), len.to_u64()))
         Sd.freeaddrinfo(found)
     }
     out
@@ -232,8 +234,6 @@ pub fn target(record: Vec<u8>) -> Option<address.Address> {
     let port = proto.u16_at(record, 0)?
     let at: u64 = 2
     let host = text_at(record, mut at)
-    let end = host.len()
-    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
-    if end == 0 || port == 0 { return .None }
-    .Some(address.Address { host: host[0..end].clone(), port })
+    if host.len() == 0 || port == 0 { return .None }
+    .Some(address.Address { host, port: port.to_u64() })
 }

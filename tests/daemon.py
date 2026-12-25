@@ -127,6 +127,12 @@ class Client:
     def result(self, d): return self.request(d)["Number"]
     def read(self, n): return read_exact(self.s, n)
 
+    def ignored(self):
+        """Nothing is answered, but the connection stays."""
+        self.s.settimeout(0.3)
+        try: raise AssertionError(f"answered with {self.s.recv(4096)}")
+        except socket.timeout: pass
+
     def closed(self):
         try:
             while self.s.recv(4096): pass
@@ -134,13 +140,13 @@ class Client:
 
 class Case(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="mor")
+        self.dir = tempfile.mkdtemp(prefix="usbfluxd")
         self.addCleanup(shutil.rmtree, self.dir, True)
 
     def path(self, name): return os.path.join(self.dir, name)
 
     def spawn(self, sock, *args, mdns=False):
-        p = subprocess.Popen([DAEMON, "-f", *([] if mdns else ["-m"]), "-s", sock, *args], stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([DAEMON, "-f", *([] if mdns else ["-m"]), "--socket", sock, *args], stderr=subprocess.DEVNULL)
         def end():
             if p.poll() is None: p.kill()
             p.wait()
@@ -160,13 +166,13 @@ class Case(unittest.TestCase):
             return d if d is not None and len(d) == count else None
         return eventually(look, f"{count} devices")
 
-    def ctl(self, *args): return subprocess.run([CTL, "-s", self.d.sock, *args], capture_output=True, text=True)
+    def ctl(self, *args): return subprocess.run([CTL, "--socket", self.d.sock, *args], capture_output=True, text=True)
 
     def start(self):
         """A daemon with one local and one remote instance."""
         self.local, self.remote = Mock("LOCAL-UDID", self.path("local")), Mock("REMOTE-UDID")
         self.address = f"127.0.0.1:{self.remote.port}"
-        self.d = self.spawn(self.path("mux"), "-l", self.path("local"), "-r", self.address)
+        self.d = self.spawn(self.path("mux"), "--local", self.path("local"), "-r", self.address)
         self.wait_devices(self.d, 2)
         return self.d
 
@@ -217,7 +223,7 @@ class Daemon(Case):
     def test_failed_connects_leave_the_client_usable(self):
         self.start()
         c = self.client()
-        for id, port, code in [(REMOTE, 8, 3), (REMOTE + 1, 7, 2), (0x09000001, 7, 2), (REMOTE, 7, 0)]:
+        for id, port, code in [(REMOTE, 8, 3), (REMOTE + 1, 7, 2), (0x09000001, 7, 1), (REMOTE, 7, 0)]:
             self.assertEqual(c.result(connect_request(id, port)), code)
 
     def test_binary_protocol(self):
@@ -243,7 +249,7 @@ class Daemon(Case):
         save = pair("SavePairRecord", "REMOTE-UDID", REMOTE) | {"PairRecordData": b"\1\2\3"}
         self.assertEqual(c.result(save), 0)
         saved = self.remote.requests("SavePairRecord")[0]
-        self.assertEqual((saved["DeviceID"], saved["PairRecordData"]), (1, b"\1\2\3"))
+        self.assertEqual((saved["DeviceID"], saved["PairRecordData"]), (REMOTE, b"\1\2\3"))  # passed on as it is
         self.assertEqual(c.result(pair("DeletePairRecord", "LOCAL-UDID", 1)), 0)
         self.assertEqual(len(self.local.requests("DeletePairRecord")), 1)
         self.assertEqual(c.request({"MessageType": "ReadBUID"})["From"], "LOCAL-UDID")
@@ -263,23 +269,24 @@ class Daemon(Case):
     def test_control_tool(self):
         self.start()
         r = self.ctl("list")
-        self.assertEqual((r.returncode, r.stdout), (0, f"0: Local (1)\n\tLOCAL-UDID\n1: {self.address} (1)\n\tREMOTE-UDID\n"))
+        self.assertEqual((r.returncode, r.stdout), (255, f"0: Local (1)\n\tLOCAL-UDID\n1: {self.address} (1)\n\tREMOTE-UDID\n"))
         self.assertIn("Instances", plistlib.loads(self.ctl("list", "xml").stdout.encode()))
-        self.assertIn("0x01000001\tREMOTE-UDID\n", self.ctl("devices").stdout)
         self.assertEqual(self.ctl("add", self.address).returncode, 2)
         self.assertEqual(self.ctl("del", self.address).stdout, "SUCCESS\n")
         self.wait_devices(self.d, 1)
         self.assertEqual(self.ctl("del", self.address).returncode, 2)
-        self.assertEqual(self.ctl("add", self.address).stdout, "SUCCESS\n")
-        self.wait_devices(self.d, 2)
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))  # bound but not listening
-            self.assertEqual(self.ctl("add", "127.0.0.1:%d" % unused.getsockname()[1]).returncode, 3)
+            closed = "127.0.0.1:%d" % unused.getsockname()[1]
+            self.assertEqual(self.ctl("add", closed).returncode, 3)
+            self.assertEqual(self.ctl("add", self.address).stdout, "SUCCESS\n")
+            self.wait_devices(self.d, 2)
+            self.assertEqual(self.ctl("add", closed).returncode, 2)  # one instance per host
         listener = self.client()
         listener.send(encode_plist(1, {"MessageType": "Listen", "ProgName": "harness"}))
         listener.packet()
         self.assertIn("<string>harness</string>", self.ctl("listeners").stdout)
-        self.assertEqual(self.ctl("nonsense").returncode, 2)
+        self.assertEqual(self.ctl("nonsense").returncode, 255)
 
     def test_malformed_client_input(self):
         self.start()
@@ -289,14 +296,16 @@ class Daemon(Case):
             c.closed()
         c = self.client()
         c.send(encode(1, PLIST, 5, b"<plist><dict>"))
-        self.assertEqual(c.number(), BADCOMMAND)
-        c.closed()
+        c.ignored()
+        c = self.client()
+        c.send(encode_plist(5, {"MessageType": "ReadPairRecord"}))
+        c.ignored()
         c = self.client()
         c.send(encode(0, CONNECT, 5, b"\1\0"))
         self.assertEqual(c.number(), BADCOMMAND)
         c.send(encode(7, LISTEN, 5))
         self.assertEqual(c.number(), BADVERSION)
-        for kind in ("Nonsense", "AddInstance", "RemoveInstance", "ReadPairRecord"):
+        for kind in ("Nonsense", "AddInstance", "RemoveInstance"):
             self.assertEqual(c.result({"MessageType": kind}), BADCOMMAND)
         self.assertEqual(c.result({"MessageType": "Connect"}), BADDEV)
         self.client().send(encode(1, 8, 1, bytes(100))[:50])
@@ -309,10 +318,11 @@ class Daemon(Case):
         send(encode(1, PLIST, 0, b"junk"))
         send(encode(1, ADD, 0, b"\1" * 10))
         send(encode(1, 99, 0))
-        send(encode_plist(0, attached(0x01000000, "BIG-ID")))
-        send(encode_plist(0, attached(2, "x" * 100_000)))
+        send(encode_plist(0, attached(0x05000002, "BIG-ID")))  # only the low 24 bits count
+        send(encode_plist(0, attached(4, "x" * 100_000)))
         send(encode_plist(0, attached(3, "THIRD")))
-        self.assertEqual(self.wait_devices(self.d, 3)[2]["Properties"]["SerialNumber"], "THIRD")
+        self.assertEqual([(d["DeviceID"], d["Properties"]["SerialNumber"]) for d in self.wait_devices(self.d, 4)[2:]],
+                         [(REMOTE + 1, "BIG-ID"), (REMOTE + 2, "THIRD")])
         for id in range(10, 400): send(encode_plist(0, attached(id, "FLOOD")))
         self.wait_devices(self.d, 1 + 128)
         send(b"\xff" * 64)
@@ -344,22 +354,19 @@ class Daemon(Case):
     def test_socket_is_replaced_and_restored(self):
         sock, moved = self.path("usbmuxd"), self.path("usbmuxd.orig")
         Mock("LOCAL-UDID", sock)
-        # Refuses to take over a socket without being told to.
-        self.assertNotEqual(self.spawn(sock, "-n", "-l", moved).wait(PATIENCE), 0)
-        self.assertTrue(self.direct(sock) and not os.path.exists(moved))
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            d = self.spawn(sock, "-R")
+            d = self.spawn(sock)
             eventually(lambda: os.path.exists(moved))
             self.wait_devices(d, 1)
             self.assertEqual(self.direct(moved), "LOCAL-UDID")
-            self.assertNotEqual(self.spawn(sock, "-R").wait(PATIENCE), 0)
+            self.assertEqual(self.spawn(sock).wait(PATIENCE), 0)  # a second one refuses to start
             self.wait_devices(d, 1)
             self.assertEqual(self.stop(d, sig), 0)
             self.assertFalse(os.path.exists(moved))
             self.assertEqual(self.direct(sock), "LOCAL-UDID")
         # A killed daemon leaves the socket moved; the next one picks it up.
         for _ in range(2):
-            d = self.spawn(sock, "-R")
+            d = self.spawn(sock)
             self.wait_devices(d, 1)
             self.stop(d, signal.SIGKILL)
             self.assertTrue(os.path.exists(moved) and self.direct(sock) is None)
@@ -367,7 +374,7 @@ class Daemon(Case):
         self.assertEqual(self.spawn(sock, "--restore").wait(PATIENCE), 0)
         self.assertTrue(not os.path.exists(moved) and self.direct(sock))
         # If something else took over the path, it is left alone.
-        d = self.spawn(sock, "-R")
+        d = self.spawn(sock)
         self.wait_devices(d, 1)
         os.remove(sock)
         Mock("OTHER", sock)
@@ -377,19 +384,19 @@ class Daemon(Case):
     def test_files_that_are_not_sockets_are_never_touched(self):
         sock, moved = self.path("usbmuxd"), self.path("usbmuxd.orig")
         with open(sock, "w") as f: f.write("precious")
-        for args in (["-n"], ["-n", "-R"]): self.assertNotEqual(self.spawn(sock, *args).wait(PATIENCE), 0)
+        for args in ([], ["-n"], ["-n", "--local", self.path("none")]): self.spawn(sock, *args).wait(PATIENCE)
         with open(sock) as f: self.assertEqual(f.read(), "precious")
         os.rename(sock, moved)
         Mock("LOCAL-UDID", sock)
-        self.assertNotEqual(self.spawn(sock, "-R").wait(PATIENCE), 0)
+        self.spawn(sock).wait(PATIENCE)
         with open(moved) as f: self.assertEqual(f.read(), "precious")
 
     def test_background_daemon(self):
         sock, local = self.path("mux"), self.path("local")
-        def run(): return subprocess.run([DAEMON, "-m", "-s", sock, "-l", local], capture_output=True, text=True, timeout=PATIENCE)
+        def run(): return subprocess.run([DAEMON, "-m", "--socket", sock, "--local", local], capture_output=True, text=True, timeout=PATIENCE)
         failed = run()
-        self.assertEqual(failed.returncode, 1)
-        self.assertIn("no usbmuxd is available", failed.stderr)
+        self.assertEqual((failed.returncode, failed.stderr), (0, ""))  # reported to syslog only
+        self.assertFalse(os.path.exists(sock))
         Mock("LOCAL-UDID", local)
         self.assertEqual(run().returncode, 0)
         # The socket is ready as soon as the command returns.
@@ -410,7 +417,7 @@ class Names(Case):
 
     def test_announced_remotes_come_and_go(self):
         mock = Mock("ANNOUNCED")
-        self.d = self.spawn(self.path("mux"), "-n", "-l", self.path("none"), mdns=True)
+        self.d = self.spawn(self.path("mux"), "-n", "--local", self.path("none"), mdns=True)
         self.wait_devices(self.d, 0)
         # Announced on this machine only.
         ad = subprocess.Popen(["dns-sd", "-lo", "-R", "usbfluxd-blood test", "_remote-mobdev._tcp", "local", str(mock.port)],
