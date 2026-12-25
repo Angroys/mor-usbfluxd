@@ -2,22 +2,26 @@
 //
 // Derived from usbfluxd's client.c, usbmux_remote.c and main.c:
 // Copyright (C) 2009 Hector Martin, Nikias Bassen, Paul Sladen
+// Copyright (C) 2013-2014 Martin Szulecki
 // Copyright (C) 2018 Nikias Bassen
 /// The event loop. One thread owns all state and polls every connection; connecting and name
 /// resolution are part of the loop, so nothing here blocks.
 ///
-/// A *client* is a connection accepted on our socket. A *backend* is a connection we made to a
+/// A *client* is a connection accepted on our socket. A *remote* is a connection we made to a
 /// usbmuxd: one long-lived listener per instance, and one per forwarded request or device
-/// connection. A *dial* is a connection to a remote that is still being made.
+/// connection. The instance on this machine is a remote too, with instance number 0. A *dial* is
+/// a connection to a remote that is still being made.
 ///
-/// Everything is kept in tables ordered by ID and looked up again after each step, because almost
-/// any step can close a connection.
+/// Clients and remotes are kept in tables ordered by ID and looked up again after each step,
+/// because almost any step can close a connection.
+///
+/// What happens to whom, and the text of the log messages, follows the original.
 namespace server
 
 const MAX_CLIENTS: u64 = 1024
 const MAX_CONNECTING: u64 = 64
 const MAX_DEVICES_PER_INSTANCE: u64 = 128
-const MAX_REMOTES: u32 = 255
+const MAX_INSTANCES: u32 = 255
 /// Service announcements being looked up at the same time.
 const MAX_RESOLVING: u64 = 256
 /// Longest attach message that is stored and passed on.
@@ -27,16 +31,16 @@ const MAX_REPLY_BACKLOG: u64 = 0x80_0000
 /// Data buffered per direction of a device connection.
 const TUNNEL_BUFFER: u64 = 0x4_0000
 const READ_CHUNK: u64 = 0x1_0000
-const MAX_INFO_CHARS: u64 = 128
+const MAX_INFO_CHARS: u64 = 1024
 
 const CONNECT_TIMEOUT: u64 = 5000
 const PROBE_TIMEOUT: u64 = 2000
-const RESOLVE_TIMEOUT: u64 = 2000
+const RESOLVE_TIMEOUT: u64 = 1000
 /// Idle time after which a remote is checked for being reachable.
 const PROBE_INTERVAL: u64 = 10_000
-const RETRY: u64 = 5000
+const BROWSE_RETRY: u64 = 5000
 const ACCEPT_RETRY: u64 = 1000
-/// Time to deliver remaining data after one side of a connection closed.
+/// Time to deliver remaining data after one side of a device connection closed.
 const DRAIN_TIMEOUT: u64 = 10_000
 const NEVER: u64 = std.u64.MAX
 
@@ -53,70 +57,85 @@ fn Conn.new(fd: i32) -> Conn { Conn { fd, input: std.bytes.Bytes.new(), output: 
 @derive(Copy, Eq)
 enum ClientState {
     Command
-    Listening
-    /// A request was passed on to this backend; input is not read until it is answered.
-    Waiting(u64)
-    Tunnel(u64)
-    /// Only remaining output is delivered.
-    Closing
+    /// Listening for devices. Whatever else the client sends ends the connection: at once if
+    /// it was told about devices when it started, otherwise after a whole message.
+    Listening { at_once: bool }
+    /// The remote it needs is still being connected to; input is not read until then.
+    Waiting
+    /// A device connection was requested.
+    Connecting
+    Connected
+    /// Sent something the original gets stuck on: it gets no more answers.
+    Stuck
 }
 
 struct Client {
     id: u64
+    /// Clients are listed in this order. A new one takes the first free place.
+    place: u64
+    number: u32
     conn: Conn
     state: ClientState
     /// 0 for binary messages, 1 for plists.
     proto: u32
-    bundle_id: Option<str>
-    prog_name: Option<str>
-    library_version: u32
+    info: plist.Dict
+    /// The remote opened for this client's last request, or 0.
+    remote: u64
+    connect_tag: u32
+    connect_device: u32
     deadline: u64
 }
 
-pub struct Endpoint {
-    /// The mDNS service name; empty if the remote was added by address.
-    pub service: str
-    pub host: str
-    pub port: u16
-}
-
 @derive(Copy, Eq)
-enum Role { Listener, Connect, Forward, Tunnel }
+enum RemoteState { Dialing, Command, Listening, Connecting, Connected }
 
-struct Backend {
+/// What is sent to a remote, and what the first answer means.
+@derive(Copy, Eq)
+enum Request { Listen, Forward, Connect, Nothing }
+
+/// Who wants an instance to be added.
+@derive(Copy, Eq)
+enum Origin { Options, Client { id: u64, tag: u32 }, Service }
+
+struct Remote {
     id: u64
+    place: u64
     conn: Conn
-    remote: u32
-    role: Role
-    /// The client a request or tunnel belongs to, or that waits for this instance to be added.
-    /// 0 for none.
-    client: u64
-    tag: u32
-    /// The usbmuxd side of a tunnel has ended.
+    state: RemoteState
+    /// The instance this connection belongs to. Also the top byte of its device IDs.
+    instance: u32
+    request: Request
+    /// The client's request this was made for.
+    kind: str
+    listener: bool
+    is_unix: bool
+    service: str
+    host: str
+    port: u16
+    origin: Origin
+    /// Set if this connection was made for a client: the client, or 0 once it is done with it.
+    client: Option<u64>
+    /// The connection this one takes the place of once it is made, or 0.
+    replaces: u64 = 0
+    /// The device's side has ended, but the connection still exists.
+    half_open: bool = false
+    /// The other side of a device connection has ended.
     eof: bool = false
-    /// For listeners; `None` for the local usbmuxd.
-    endpoint: Option<Endpoint> = .None
-    /// Whether the instance accepted our listen request.
-    listening: bool = false
     last_active: u64 = 0
     probing: bool = false
 }
 
 struct Dial {
     id: u64
-    backend: u64
+    remote: u64
     /// Only checks that the remote can be reached.
     probe: bool
+    host: str
     port: u16
-    /// Addresses still to be tried.
-    addresses: Vec<Vec<u8>>
-    /// Running while more addresses may come.
+    address: Option<Vec<u8>>
     query: Option<dns.Query>
-    /// Address families the query has not answered for.
-    unanswered: u32
     fd: i32
     deadline: u64
-    error: str
 }
 
 struct Resolve { id: u64, name: str, query: dns.Query, deadline: u64 }
@@ -125,26 +144,30 @@ struct Device { id: u32, dict: plist.Dict }
 
 /// Why a request was turned down.
 @derive(Copy)
-pub struct Refused { pub code: u32 }
+struct Refused { code: u32 }
+
+/// Nothing is answered and the client is stuck, as in the original.
+@derive(Copy)
+struct Ignored {}
 
 @derive(Copy)
-enum Token { Stop, Accept, Browse, Client(u64), Backend(u64), DialName(u64), DialSocket(u64), Resolve(u64) }
+enum Token { Stop, Accept, Browse, Client(u64), Remote(u64), DialName(u64), DialSocket(u64), Resolve(u64) }
 
 pub struct Server {
     listener: i32
-    /// Socket of the local usbmuxd, or empty if it is not to be used.
+    /// Socket of the local usbmuxd.
     local: str
-    local_retry: u64
     accept_retry: u64
     browse: Option<dns.Query>
     browse_retry: u64
     clients: Vec<Client>
-    backends: Vec<Backend>
+    remotes: Vec<Remote>
     dials: Vec<Dial>
     resolves: Vec<Resolve>
-    /// Attach messages with their mapped device IDs.
+    /// Attach messages with their mapped device IDs, in the order the devices appeared.
     devices: Vec<Device>
     next_id: u64
+    next_number: u32
     scratch: Vec<u8>
     log: log.Log
 }
@@ -152,16 +175,22 @@ pub struct Server {
 /// What the loop needs from the system.
 pub bundle System = { posix.Posix, dns.Sd, dns.Memory }
 
-pub fn Server.new(listener: i32, local: str, l: log.Log) -> Server needs { posix.Posix } {
+pub fn Server.new(listener: i32, local: str, mdns: bool, l: log.Log) -> Server needs { System } {
     let s = Server {
-        listener, local: local.clone(), local_retry: NEVER, accept_retry: NEVER
-        browse: .None, browse_retry: NEVER
-        clients: [], backends: [], dials: [], resolves: [], devices: []
-        next_id: 1, scratch: Vec.filled<u8>(READ_CHUNK, 0), log: l
+        listener, local: local.clone(), accept_retry: NEVER, browse: .None, browse_retry: NEVER
+        clients: [], remotes: [], dials: [], resolves: [], devices: []
+        next_id: 1, next_number: 0, scratch: Vec.filled<u8>(READ_CHUNK, 0), log: l
     }
-    s.connect_local()
+    if s.connect_local() is .Some(id) {
+        let .Some(r) = s.remote(id) else { return s }
+        s.remotes[r].listener = true
+        s.send_request(id, .Listen, 0, proto.request("Listen"))
+    }
+    if mdns { s.start_browsing() } else { l.write(log.WARNING, "mDNS support disabled - instances have to be managed manually") }
     s
 }
+
+pub fn Server.set_log(mut s: Server, l: log.Log) { s.log = l }
 
 /// Serves until `stop` becomes readable.
 pub fn Server.run(mut s: Server, stop: i32) needs { System } fails { std.os.Errno } {
@@ -190,13 +219,23 @@ pub fn Server.run(mut s: Server, stop: i32) needs { System } fails { std.os.Errn
                 .Accept => s.accept()
                 .Browse => s.browse_ready()
                 .Client(id) => s.client_ready(id, revents)
-                .Backend(id) => s.backend_ready(id, revents)
+                .Remote(id) => s.remote_ready(id, revents)
                 .DialName(id) => s.dial_name_ready(id)
                 .DialSocket(id) => s.dial_socket_ready(id)
                 .Resolve(id) => s.resolve_ready(id)
             }
         }
     }
+}
+
+/// Closes everything.
+pub fn Server.shut_down(mut s: Server) needs { System } {
+    let places: Vec<u64> = [c.place for c in s.clients]
+    let clients: Vec<u64> = [s.clients[i].id for i in in_order(places)]
+    for id in clients { s.close_client(id) }
+    places = [r.place for r in s.remotes]
+    let remotes: Vec<u64> = [s.remotes[i].id for i in in_order(places)]
+    for id in remotes { s.dispose(id) }
 }
 
 priv fn watch(mut fds: Vec<posix.PollFd>, mut tokens: Vec<Token>, fd: i32, read: bool, write: bool, token: Token) {
@@ -210,22 +249,23 @@ fn Server.poll_set(s: Server, mut fds: Vec<posix.PollFd>, mut tokens: Vec<Token>
     if s.browse is .Some(q) { watch(mut fds, mut tokens, q.fd, true, false, .Browse) }
     for c in s.clients {
         let read = match c.state {
-            .Command | .Listening => true
-            .Waiting(_) | .Closing => false
-            .Tunnel(b) => c.deadline == NEVER && (if s.backend(b) is .Some(i) { s.backends[i].conn.output.len() < TUNNEL_BUFFER } else { false })
+            .Command | .Listening { .. } | .Stuck => true
+            .Waiting | .Connecting => false
+            .Connected => c.deadline == NEVER && (if s.remote(c.remote) is .Some(r) { s.remotes[r].conn.output.len() < TUNNEL_BUFFER } else { false })
         }
         let write = c.conn.output.len() > 0
         // Hangups are reported even without any requested events. That is wanted while waiting,
-        // but would spin for a throttled tunnel.
-        if read || write || c.state is .Waiting(_) { watch(mut fds, mut tokens, c.conn.fd, read, write, .Client(c.id)) }
+        // but would spin for a throttled connection.
+        if read || write || c.state != .Connected { watch(mut fds, mut tokens, c.conn.fd, read, write, .Client(c.id)) }
     }
-    for b in s.backends {
-        if b.conn.fd < 0 { continue }
-        let read = if b.role == .Tunnel {
-            !b.eof && (if s.client(b.client) is .Some(i) { s.clients[i].conn.output.len() < TUNNEL_BUFFER && s.clients[i].deadline == NEVER } else { false })
+    for r in s.remotes {
+        if r.conn.fd < 0 { continue }
+        let read = if r.state == .Connected {
+            !r.eof && !r.half_open && (if s.client(r.client ?? 0) is .Some(c) { s.clients[c].conn.output.len() < TUNNEL_BUFFER && s.clients[c].deadline == NEVER } else { false })
         } else { true }
-        let write = b.conn.output.len() > 0
-        if read || write { watch(mut fds, mut tokens, b.conn.fd, read, write, .Backend(b.id)) }
+        let write = r.conn.output.len() > 0
+        // A half-open connection is only watched for its end.
+        if read || write || (r.half_open && !r.eof) { watch(mut fds, mut tokens, r.conn.fd, read, write, .Remote(r.id)) }
     }
     for d in s.dials {
         if d.query is .Some(q) { watch(mut fds, mut tokens, q.fd, true, false, .DialName(d.id)) }
@@ -234,15 +274,15 @@ fn Server.poll_set(s: Server, mut fds: Vec<posix.PollFd>, mut tokens: Vec<Token>
     for r in s.resolves { watch(mut fds, mut tokens, r.query.fd, true, false, .Resolve(r.id)) }
 }
 
-fn Backend.probe_due(b: Backend) -> u64 {
-    if b.endpoint.is_some() && b.conn.fd >= 0 && !b.probing { b.last_active + PROBE_INTERVAL } else { NEVER }
+fn Remote.probe_due(r: Remote) -> u64 {
+    if !r.is_unix && r.conn.fd >= 0 && !r.probing { r.last_active + PROBE_INTERVAL } else { NEVER }
 }
 
 /// Sleeps until something is due, or indefinitely if nothing is.
 fn Server.poll_timeout(s: Server) -> i32 needs { posix.Posix } {
-    let due = std.num.min(std.num.min(s.local_retry, s.accept_retry), s.browse_retry)
+    let due = std.num.min(s.accept_retry, s.browse_retry)
     for c in s.clients { due = std.num.min(due, c.deadline) }
-    for b in s.backends { due = std.num.min(due, b.probe_due()) }
+    for r in s.remotes { due = std.num.min(due, r.probe_due()) }
     for d in s.dials { due = std.num.min(due, d.deadline) }
     for r in s.resolves { due = std.num.min(due, r.deadline) }
     if due == NEVER { return -1 }
@@ -250,24 +290,20 @@ fn Server.poll_timeout(s: Server) -> i32 needs { posix.Posix } {
     if due <= now { 0 } else { std.num.min(due - now, 60_000).to_i32() }
 }
 
-/// Does what has become due, and starts new dials.
+/// Does what has become due, and moves dials on.
 fn Server.tick(mut s: Server) needs { System } {
     let now = posix.now_ms()
     if now >= s.accept_retry { s.accept_retry = NEVER }
-    if now >= s.local_retry { s.connect_local() }
     if now >= s.browse_retry { s.start_browsing() }
     let expired: Vec<u64> = [c.id for c in s.clients if now >= c.deadline]
     for id in expired { s.close_client(id) }
     let late: Vec<u64> = [r.id for r in s.resolves if now >= r.deadline]
-    for id in late { s.finish_resolve(id, "timed out") }
-    let probes: Vec<u64> = [b.id for b in s.backends if now >= b.probe_due()]
+    for id in late { s.remove_resolve(id) }
+    let probes: Vec<u64> = [r.id for r in s.remotes if now >= r.probe_due()]
     for id in probes {
-        let .Some(i) = s.backend(id) else { continue }
-        if s.backends[i].endpoint is .Some(e) {
-            let (host, port) = (e.host.clone(), e.port)
-            s.backends[i].probing = true
-            s.start_dial(id, true, host, port)
-        }
+        let .Some(r) = s.remote(id) else { continue }
+        s.remotes[r].probing = true
+        s.start_dial(id, true)
     }
     let dials: Vec<u64> = [d.id for d in s.dials]
     for id in dials { s.advance_dial(id, now) }
@@ -291,47 +327,92 @@ fn Server.client(s: Server, id: u64) -> Option<u64> {
     if low < s.clients.len() && s.clients[low].id == id { .Some(low) } else { .None }
 }
 
-fn Server.backend(s: Server, id: u64) -> Option<u64> {
+fn Server.remote(s: Server, id: u64) -> Option<u64> {
     let low: u64 = 0
-    let high = s.backends.len()
+    let high = s.remotes.len()
     while low < high {
         let middle = (low + high) / 2
-        if s.backends[middle].id < id { low = middle + 1 } else { high = middle }
+        if s.remotes[middle].id < id { low = middle + 1 } else { high = middle }
     }
-    if low < s.backends.len() && s.backends[low].id == id { .Some(low) } else { .None }
+    if low < s.remotes.len() && s.remotes[low].id == id { .Some(low) } else { .None }
 }
 
 fn Server.dial(s: Server, id: u64) -> Option<u64> { s.dials.find_index({ d => d.id == id }) }
+fn Server.device(s: Server, id: u32) -> Option<u64> { s.devices.find_index({ d => d.id == id }) }
 
-/// Position of the first device whose ID is not below `id`.
-fn Server.device_place(s: Server, id: u32) -> u64 {
-    let i: u64 = 0
-    while i < s.devices.len() && s.devices[i].id < id { i += 1 }
-    i
+/// The lowest number that is not in `taken`.
+fn first_free(taken: Vec<u64>) -> u64 {
+    let used: Vec<bool> = Vec.filled<bool>(taken.len() + 1, false)
+    for n in taken { if n < used.len() { used[n] = true } }
+    let free: u64 = 0
+    while used[free] { free += 1 }
+    free
 }
 
-/// Forgets a backend and closes its connection, also one still being made.
-fn Server.remove_backend(mut s: Server, id: u64) needs { System } {
-    let .Some(i) = s.backend(id) else { return }
-    if s.backends.try_remove(i) is .Some(b) { posix.close(b.conn.fd) }
-    let related: Vec<u64> = [d.id for d in s.dials if d.backend == id]
-    for dial in related { s.remove_dial(dial) }
+/// Positions in the order of `places`.
+fn in_order(places: Vec<u64>) -> Vec<u64> {
+    let most: u64 = 0
+    for p in places { most = std.num.max(most, p + 1) }
+    let at: Vec<Option<u64>> = Vec.filled<Option<u64>>(most, .None)
+    for i in 0..places.len() { at[places[i]] = .Some(i) }
+    let out: Vec<u64> = []
+    for entry in at { if entry is .Some(i) { out.push(i) } }
+    out
 }
+
+/// Stands in for the addresses in the original's log messages.
+fn pointer(id: u64) -> str { "0x${std.text.fmt_hex_u64(id, 1)}" }
 
 // ---- Connecting to remotes ----
 
-fn Server.start_dial(mut s: Server, backend: u64, probe: bool, host: str, port: u16) needs { System } {
-    let d = Dial {
-        id: s.new_id(), backend, probe, port
-        addresses: dns.literal(host), query: .None, unanswered: 0, fd: -1
-        deadline: posix.now_ms() + (if probe { PROBE_TIMEOUT } else { CONNECT_TIMEOUT })
-        error: "host has no address"
+fn Server.add_remote(mut s: Server, move r: Remote) -> u64 needs { posix.Posix } {
+    r.id = s.new_id()
+    let places: Vec<u64> = [other.place for other in s.remotes]
+    r.place = first_free(places)
+    r.last_active = posix.now_ms()
+    if r.conn.fd >= 0 { s.log.write(log.INFO, "New Remote fd ${r.conn.fd}") }
+    let id = r.id
+    s.remotes.push(move r)
+    id
+}
+
+fn new_remote(fd: i32, instance: u32) -> Remote {
+    Remote {
+        id: 0, place: 0, conn: Conn.new(fd), state: .Command, instance, request: .Nothing, kind: "", listener: false
+        is_unix: true, service: "", host: "", port: 0, origin: .Options, client: .None
     }
-    if d.addresses.len() == 0 {
-        try {
-            d.query = .Some(dns.addresses(host)?)
-            d.unanswered = 2
-        } catch { dns.Failed { code } => { d.error = "DNS-SD error $code" } }
+}
+
+/// Opens a connection to the usbmuxd on this machine.
+fn Server.connect_local(mut s: Server) -> Option<u64> needs { posix.Posix } {
+    let fd = try { posix.connect_unix(s.local)? } catch {
+        std.os.Errno { code } => {
+            if code == posix.ENOENT { s.log.write(log.ERROR, "socket_connect_unix: stat '${s.local}': ${posix.error_text(code)}") }
+            else { s.log.write(log.DEBUG, "socket_connect_unix: connect: ${posix.error_text(code)}") }
+            s.log.write(log.ERROR, "ERROR: Failed to connect to unix socket '${s.local}'")
+            return .None
+        }
+    }
+    .Some(s.add_remote(new_remote(fd, 0)))
+}
+
+fn Server.too_many_dials(s: Server) -> bool needs { posix.Posix } {
+    if s.dials.len() < MAX_CONNECTING { return false }
+    s.log.write(log.WARNING, "Too many connections are being made. Refusing another.")
+    true
+}
+
+/// Starts connecting to where `remote` is.
+fn Server.start_dial(mut s: Server, remote: u64, probe: bool) needs { System } {
+    let .Some(r) = s.remote(remote) else { return }
+    let host = s.remotes[r].host.clone()
+    let d = Dial {
+        id: s.new_id(), remote, probe, host, port: s.remotes[r].port, address: .None, query: .None, fd: -1
+        deadline: posix.now_ms() + (if probe { PROBE_TIMEOUT } else { CONNECT_TIMEOUT })
+    }
+    if address.valid_host(d.host) {
+        d.address = dns.literal(d.host)
+        if d.address.is_none() { d.query = try { .Some(dns.addresses(d.host)?) } catch { dns.Failed { .. } => .None } }
     }
     // Continued by `tick`, so callers never see the result before they are done.
     s.dials.push(move d)
@@ -344,29 +425,34 @@ fn Server.remove_dial(mut s: Server, id: u64) needs { System } {
     posix.close(d.fd)
 }
 
-/// Tries addresses until one is being connected to, and gives up when none are left.
 fn Server.advance_dial(mut s: Server, id: u64, now: u64) needs { System } {
-    while s.dial(id) is .Some(i) {
-        if now >= s.dials[i].deadline {
-            s.finish_dial(id, "timed out")
-            return
+    let .Some(i) = s.dial(id) else { return }
+    if now >= s.dials[i].deadline {
+        s.log.write(log.DEBUG, "socket_connect_timeout: connect: timeout")
+        s.finish_dial(id, false)
+        return
+    }
+    if s.dials[i].fd >= 0 || s.dials[i].query.is_some() { return }
+    let host = s.dials[i].host.clone()
+    let target = if s.dials[i].address is .Some(a) { a.clone() } else {
+        s.log.write(log.ERROR, "socket_connect_timeout: unknown host '$host'")
+        s.finish_dial(id, false)
+        return
+    }
+    if target.len() < 4 {
+        s.finish_dial(id, false)
+        return
+    }
+    // The port, in network byte order.
+    target[2] = (s.dials[i].port >> 8).to_u8()
+    target[3] = s.dials[i].port.to_u8()
+    try {
+        if posix.dial(target, mut s.dials[i].fd)? is .Connected { s.finish_dial(id, true) }
+    } catch {
+        std.os.Errno { code } => {
+            s.log.write(log.ERROR, "socket_connect_timeout: ERROR: connect: ${posix.error_text(code)}")
+            s.finish_dial(id, false)
         }
-        if s.dials[i].fd >= 0 { return }
-        if s.dials[i].addresses.len() == 0 {
-            if s.dials[i].query.is_none() {
-                let error = s.dials[i].error.clone()
-                s.finish_dial(id, error)
-            }
-            return
-        }
-        let .Some(target) = s.dials[i].addresses.try_remove(0) else { return }
-        // Both kinds of socket address have the port at the same place, in network byte order.
-        if target.len() < 4 { continue }
-        target[2] = (s.dials[i].port >> 8).to_u8()
-        target[3] = s.dials[i].port.to_u8()
-        try {
-            if posix.dial(target, mut s.dials[i].fd)? is .Connected { s.finish_dial(id, "") }
-        } catch { std.os.Errno { code } => { s.dials[i].error = posix.error_text(code) } }
     }
 }
 
@@ -374,79 +460,125 @@ fn Server.dial_name_ready(mut s: Server, id: u64) needs { System } {
     let .Some(i) = s.dial(id) else { return }
     let .Some(query) = s.dials[i].query else { return }
     let q: dns.Query = query
-    let done = try {
-        for record in q.results()? {
-            if record.len() > 4 { s.dials[i].addresses.push(record.view_of()[4..].to_vec()) }
-            else if s.dials[i].unanswered > 0 { s.dials[i].unanswered -= 1 }
-        }
-        s.dials[i].unanswered == 0
-    } catch {
-        dns.Failed { code } => {
-            s.dials[i].error = "DNS-SD error $code"
-            true
-        }
-    }
-    if done {
-        q.close()
-        s.dials[i].query = .None
-    }
+    let records: Vec<Vec<u8>> = try { q.results()? } catch { dns.Failed { .. } => [[]] }
+    if records.len() == 0 { return }
+    // As in the original, only the first address counts. An answer without one is final too.
+    if records[0].len() > 4 { s.dials[i].address = .Some(records[0].view_of()[4..].to_vec()) }
+    q.close()
+    s.dials[i].query = .None
 }
 
 fn Server.dial_socket_ready(mut s: Server, id: u64) needs { System } {
     let .Some(i) = s.dial(id) else { return }
     if s.dials[i].fd < 0 { return }
     let code = posix.socket_error(s.dials[i].fd)
-    if code == 0 {
-        s.finish_dial(id, "")
-        return
-    }
-    // The next address is tried by `tick`.
-    posix.close(s.dials[i].fd)
-    s.dials[i].fd = -1
-    s.dials[i].error = posix.error_text(code)
+    if code == 0 { s.log.write(log.ERROR, "${s.dials[i].host}:${s.dials[i].port} is open") }
+    else { s.log.write(log.ERROR, "socket error $code") }
+    s.finish_dial(id, code == 0)
 }
 
-/// Hands the outcome to the backend; no error means connected.
-fn Server.finish_dial(mut s: Server, id: u64, error: str) needs { System } {
+fn Server.finish_dial(mut s: Server, id: u64, connected: bool) needs { System } {
     let .Some(i) = s.dial(id) else { return }
-    let (backend, probe) = (s.dials[i].backend, s.dials[i].probe)
+    let (remote, probe) = (s.dials[i].remote, s.dials[i].probe)
     let fd = s.dials[i].fd
-    if error.len() == 0 && !probe { s.dials[i].fd = -1 }
+    if connected && !probe { s.dials[i].fd = -1 }
     s.remove_dial(id)
-    // A backend takes its dials with it, so it is still there.
-    let .Some(b) = s.backend(backend) else { return }
+    // A remote takes its dials with it, so it is still there.
+    let .Some(r) = s.remote(remote) else { return }
     if probe {
-        s.backends[b].probing = false
-        s.backends[b].last_active = posix.now_ms()
-        if error.len() > 0 { s.drop_backend(backend, "remote is unreachable") }
+        s.remotes[r].probing = false
+        s.remotes[r].last_active = posix.now_ms()
+        if !connected { s.dispose(remote) }
         return
     }
-    if error.len() > 0 {
-        s.drop_backend(backend, "cannot connect: $error")
+    let (host, port) = (s.remotes[r].host.clone(), s.remotes[r].port)
+    if !connected {
+        s.log.write(log.ERROR, "ERROR: Could not connect to $host:$port")
+        s.dial_failed(remote)
         return
     }
     posix.no_delay(fd)
-    s.backends[b].conn.fd = fd
-    if s.backends[b].role == .Listener {
-        s.backends[b].last_active = posix.now_ms()
-        if s.backends[b].endpoint is .Some(e) { s.log.write(log.NOTICE, "added remote \"${e.host}\" port ${e.port}") }
-        let (client, tag) = (s.backends[b].client, s.backends[b].tag)
-        s.backends[b].client = 0
-        if client != 0 { s.finish_request(client, tag, proto.RESULT_OK) }
+    s.log.write(log.INFO, "New Remote fd $fd")
+    s.remotes[r].conn.fd = fd
+    s.remotes[r].last_active = posix.now_ms()
+    if s.remotes[r].request == .Listen {
+        s.instance_added(remote)
+        return
     }
-    s.flush_backend(backend)
+    s.replace(remote)
+    let .Some(r) = s.remote(remote) else { return }
+    s.remotes[r].state = if s.remotes[r].request == .Connect { .Connecting } else { .Command }
+    if s.client(s.remotes[r].client ?? 0) is .Some(c) { s.clients[c].state = if s.remotes[r].request == .Connect { .Connecting } else { .Command } }
+    let client = s.remotes[r].client ?? 0
+    s.flush_remote(remote)
+    if s.client(client) is .Some(_) { s.process_client(client) }
+}
+
+/// Forgets a remote that could not be reached and answers whoever needed it.
+fn Server.dial_failed(mut s: Server, id: u64) needs { System } {
+    let .Some(i) = s.remote(id) else { return }
+    let .Some(r) = s.remotes.try_remove(i) else { return }
+    if r.request == .Listen {
+        let where_it_is = "${r.host}:${r.port}"
+        match r.origin {
+            .Options => s.log.write(log.ERROR, "ERROR: Failed to add $where_it_is to list of remotes")
+            .Service => s.log.write(log.ERROR, "service_browse_cb: Failed to add remote service ${r.service} ($where_it_is)")
+            .Client { id: client, tag } => {
+                s.log.write(log.ERROR, "Failed to add remote $where_it_is")
+                s.answer(client, tag, proto.RESULT_CONNREFUSED)
+            }
+        }
+        return
+    }
+    let client = r.client ?? 0
+    let .Some(c) = s.client(client) else { return }
+    // The connection for the request before this one stays, if there is one.
+    s.clients[c].remote = r.replaces
+    s.no_remote(r.kind, s.clients[c].connect_device)
+    if r.request == .Connect {
+        s.answer(client, s.clients[c].connect_tag, proto.RESULT_BADCOMMAND)
+        return
+    }
+    // The original does not recover from a failed pair record request.
+    s.clients[c].state = if r.kind == "ReadBUID" { .Command } else { .Stuck }
+    s.process_client(client)
+}
+
+/// Logs that a request could not be passed on.
+fn Server.no_remote(s: Server, kind: str, device: u32) needs { posix.Posix } {
+    let id = device.to_i32()
+    s.log.write(log.ERROR, if kind == "Connect" { "usbmux_remote_connect: Could not find remote mux device for id $id" }
+        else if kind == "ReadBUID" { "usbmux_remote_read_buid: ERROR: Could not determine remote to read BUID from?!" }
+        else {
+            let name = if kind == "ReadPairRecord" { "read" } else if kind == "SavePairRecord" { "save" } else { "delete" }
+            "usbmux_remote_${name}_pair_record: ERROR: Could not determine remote for device_id $id?!"
+        })
+}
+
+/// Gives a result to a client that waited for a remote.
+fn Server.answer(mut s: Server, client: u64, tag: u32, result: u32) needs { System } {
+    let .Some(c) = s.client(client) else { return }
+    s.clients[c].state = .Command
+    s.reply_result(client, tag, result)
+    s.process_client(client)
 }
 
 // ---- Discovery ----
 
-pub fn Server.start_browsing(mut s: Server) needs { System } {
+fn Server.start_browsing(mut s: Server) needs { System } {
     s.browse_retry = NEVER
     try { s.browse = .Some(dns.browse()?) } catch { dns.Failed { code } => s.browsing_failed(code) }
 }
 
 fn Server.browsing_failed(mut s: Server, code: i32) needs { posix.Posix } {
-    s.log.write(log.ERROR, "mDNS browsing failed: DNS-SD error $code; retrying")
-    s.browse_retry = posix.now_ms() + RETRY
+    s.log.write(log.DEBUG, "Looking for mDNS services failed with DNS-SD error $code. Retrying.")
+    s.browse_retry = posix.now_ms() + BROWSE_RETRY
+}
+
+/// The original only understands ASCII names and takes others as empty.
+fn ascii(name: str) -> str {
+    for i in 0..name.len() { if name.byte(i) >= 128 { return "" } }
+    name.clone()
 }
 
 fn Server.browse_ready(mut s: Server) needs { System } {
@@ -467,13 +599,15 @@ fn Server.browse_ready(mut s: Server) needs { System } {
         let old: Vec<u64> = [r.id for r in s.resolves if r.name == name]
         for id in old { s.remove_resolve(id) }
         if !f.added {
-            let gone: Vec<u64> = [b.id for b in s.backends if (if b.endpoint is .Some(e) { e.service == name } else { false })]
-            for id in gone { s.drop_backend(id, "removed") }
+            let shown = ascii(name)
+            let gone = s.find_instance({ r => r.service == shown })
+            s.log.write(log.NOTICE, "service_browse_cb: Removed service $shown (${if gone != 0 { "0" } else { "-1" }})")
+            s.instance_died(gone)
         } else if s.resolves.len() < MAX_RESOLVING {
             try {
                 let query = dns.resolve(f)?
                 s.resolves.push(Resolve { id: s.new_id(), name, query, deadline: posix.now_ms() + RESOLVE_TIMEOUT })
-            } catch { dns.Failed { code } => s.log.write(log.ERROR, "could not resolve mDNS service \"$name\": DNS-SD error $code") }
+            } catch { dns.Failed { code } => s.log.write(log.DEBUG, "Looking up $name failed with DNS-SD error $code") }
         }
     }
 }
@@ -483,214 +617,331 @@ fn Server.remove_resolve(mut s: Server, id: u64) needs { dns.Sd, dns.Memory } {
     if s.resolves.try_remove(i) is .Some(r) { r.query.close() }
 }
 
-fn Server.finish_resolve(mut s: Server, id: u64, error: str) needs { System } {
-    if s.resolves.find_index({ r => r.id == id }) is .Some(i) {
-        s.log.write(log.ERROR, "could not resolve mDNS service \"${s.resolves[i].name}\": $error")
-    }
-    s.remove_resolve(id)
-}
-
 fn Server.resolve_ready(mut s: Server, id: u64) needs { System } {
     let .Some(i) = s.resolves.find_index({ r => r.id == id }) else { return }
-    let name = s.resolves[i].name.clone()
+    let name = ascii(s.resolves[i].name)
     let records = try { s.resolves[i].query.results()? } catch {
-        dns.Failed { code } => {
-            s.finish_resolve(id, "DNS-SD error $code")
+        dns.Failed { .. } => {
+            s.remove_resolve(id)
             return
         }
     }
     if records.len() == 0 { return }
-    let .Some(a) = dns.target(records[0]) else {
-        s.finish_resolve(id, "it has no address")
-        return
-    }
     s.remove_resolve(id)
-    try { let _ = s.add_remote(name, a.host, a.port, 0, 0)? } catch {
-        Refused { code } => s.log.write(log.DEBUG, "not adding mDNS service \"$name\" (code $code)")
+    let .Some(a) = dns.target(records[0]) else { return }
+    if ascii(a.host).len() == 0 { return }
+    try { s.add_instance(name, a.host, a.port.to_u16(), .Service)? } catch {
+        Refused { code } => {
+            if code == proto.RESULT_BADDEV { s.log.write(log.DEBUG, "service_browse_cb: Remote service $name is already present.") }
+            else { s.log.write(log.ERROR, "service_browse_cb: Failed to add remote service $name (${a.host}:${a.port})") }
+        }
     }
 }
 
 // ---- Instances ----
 
-fn Server.connect_local(mut s: Server) needs { posix.Posix } {
-    s.local_retry = NEVER
-    if s.local.len() == 0 { return }
-    try {
-        let fd = posix.connect_unix(s.local)?
-        let _ = s.add_listener(0, .None, fd, 0, 0)
-    } catch {
-        std.os.Errno { code } => {
-            s.log.write(log.DEBUG, "cannot connect to ${s.local}: ${posix.error_text(code)}")
-            s.local_retry = posix.now_ms() + RETRY
-        }
+/// Adds an instance from the command line.
+pub fn Server.add_option(mut s: Server, host: str, port: u16) needs { System } {
+    try { s.add_instance(host, host, port, .Options)? } catch {
+        Refused { .. } => s.log.write(log.ERROR, "ERROR: Failed to add $host:$port to list of remotes")
     }
 }
 
-fn Server.add_listener(mut s: Server, remote: u32, move endpoint: Option<Endpoint>, fd: i32, client: u64, tag: u32) -> u64 needs { posix.Posix } {
-    let conn = Conn.new(fd)
-    conn.output = proto.encode_plist(0, proto.request("Listen"))
-    let id = s.new_id()
-    s.backends.push(Backend { id, conn, remote, role: .Listener, client, tag, endpoint, last_active: posix.now_ms() })
-    id
+/// Starts connecting to a remote usbmuxd. As in the original, there can be only one per service
+/// name, and instances added by address use the host as that name.
+fn Server.add_instance(mut s: Server, service: str, host: str, port: u16, origin: Origin) needs { System } fails { Refused } {
+    for r in s.remotes {
+        if r.listener && !r.is_unix && (r.service == service || (r.host == host && r.port == port)) { fail Refused { code: proto.RESULT_BADDEV } }
+    }
+    if s.too_many_dials() { fail Refused { code: proto.RESULT_CONNREFUSED } }
+    let r = new_remote(-1, 0)
+    r.state = .Dialing
+    r.request = .Listen
+    r.listener = true
+    r.is_unix = false
+    r.service = service.clone()
+    r.host = host.clone()
+    r.port = port
+    r.origin = origin
+    let id = s.add_remote(move r)
+    s.start_dial(id, false)
 }
 
-/// Starts connecting to a remote usbmuxd. `client` is told when that is done, unless it is 0.
-pub fn Server.add_remote(mut s: Server, service: str, host: str, port: u16, client: u64, tag: u32) -> u64 needs { System } fails { Refused } {
-    if !address.valid_host(host) || port == 0 { fail Refused { code: proto.RESULT_CONNREFUSED } }
-    let used: Vec<bool> = Vec.filled<bool>(MAX_REMOTES.to_u64() + 1, false)
-    for b in s.backends {
-        if b.endpoint is .Some(e) {
-            if (service.len() > 0 && e.service == service) || (e.host == host && e.port == port) { fail Refused { code: proto.RESULT_BADDEV } }
-            used[b.remote.to_u64()] = true
-        }
-    }
-    let remote: u32 = 1
-    while remote <= MAX_REMOTES && used[remote.to_u64()] { remote += 1 }
-    if remote > MAX_REMOTES {
-        s.log.write(log.ERROR, "too many remotes; remove one before adding more")
-        fail Refused { code: proto.RESULT_CONNREFUSED }
-    }
-    s.check_connecting()?
-    let endpoint = Endpoint { service: service.clone(), host: host.clone(), port }
-    let id = s.add_listener(remote, .Some(move endpoint), -1, client, tag)
-    s.start_dial(id, false, host, port)
-    id
-}
-
-fn Server.check_connecting(s: Server) needs { posix.Posix } fails { Refused } {
-    let connecting: u64 = 0
-    for b in s.backends { if b.conn.fd < 0 { connecting += 1 } }
-    if connecting >= MAX_CONNECTING {
-        s.log.write(log.WARNING, "too many connections being made; refusing another")
-        fail Refused { code: proto.RESULT_CONNREFUSED }
-    }
-}
-
-/// Opens a connection to an instance on behalf of a client, which then waits for the answer to
-/// `message`.
-fn Server.forward(mut s: Server, client: u64, tag: u32, remote: u32, role: Role, message: plist.Dict) needs { System } fails { Refused } {
-    let conn = Conn.new(-1)
-    let host: str = ""
-    let port: u16 = 0
-    if remote == 0 {
-        if s.local.len() == 0 { fail Refused { code: proto.RESULT_BADDEV } }
-        conn.fd = try { posix.connect_unix(s.local)? } catch {
-            std.os.Errno { code } => {
-                s.log.write(log.ERROR, "cannot connect to ${s.local}: ${posix.error_text(code)}")
-                fail Refused { code: proto.RESULT_CONNREFUSED }
-            }
-        }
-    } else {
-        for b in s.backends {
-            if b.remote == remote && b.listening {
-                if b.endpoint is .Some(e) {
-                    host = e.host.clone()
-                    port = e.port
-                }
-            }
-        }
-        if port == 0 { fail Refused { code: proto.RESULT_BADDEV } }
-        s.check_connecting()?
-    }
-    conn.output = proto.encode_plist(tag, message)
-    let id = s.new_id()
-    s.backends.push(Backend { id, conn, remote, role, client, tag })
-    if remote != 0 { s.start_dial(id, false, host, port) }
-    if s.client(client) is .Some(i) { s.clients[i].state = .Waiting(id) }
-}
-
-// ---- Backends ----
-
-fn Server.backend_ready(mut s: Server, id: u64, revents: i16) needs { System } {
-    if revents & posix.POLLOUT != 0 { s.flush_backend(id) }
-    if revents & ~posix.POLLOUT == 0 { return }
-    let .Some(i) = s.backend(id) else { return }
-    let client = s.backends[i].client
-    let tunnel = s.backends[i].role == .Tunnel
-    let fd = s.backends[i].conn.fd
-    let got = try {
-        if tunnel {
-            let .Some(c) = s.client(client) else { return }
-            posix.read_more(fd, mut s.scratch, mut s.clients[c].conn.output)?
-        } else { posix.read_more(fd, mut s.scratch, mut s.backends[i].conn.input)? }
-    } catch {
-        std.os.Errno { code } => {
-            s.drop_backend(id, "read failed: ${posix.error_text(code)}")
-            return
-        }
-    }
-    let n = got ?? 0
-    if n == 0 {
-        if got.is_some() || revents & posix.HANGUP != 0 { s.drop_backend(id, "connection closed") }
+/// The connection for a new instance is ready.
+fn Server.instance_added(mut s: Server, id: u64) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    let used: Vec<u64> = [other.instance.to_u64() for other in s.remotes if other.listener && other.state != .Dialing && !other.is_unix]
+    used.push(0)
+    let number = first_free(used).to_u32()
+    if number > MAX_INSTANCES {
+        s.log.write(log.ERROR, "remote_mux_service_add: Too many remotes. Release others before adding more.")
+        posix.close(s.remotes[r].conn.fd)
+        s.dial_failed(id)
         return
     }
-    if tunnel { s.flush_client(client) } else {
-        if s.backends[i].role == .Listener { s.backends[i].last_active = posix.now_ms() }
-        s.process_backend(id)
+    s.log.write(log.NOTICE, "remote_mux_service_add: new remote id: $number")
+    s.remotes[r].instance = number
+    s.remotes[r].state = .Command
+    let added = "Added remote ${s.remotes[r].host}:${s.remotes[r].port}"
+    match s.remotes[r].origin {
+        .Service => s.log.write(log.NOTICE, "service_browse_cb: Added service ${s.remotes[r].service}")
+        .Options => s.log.write(log.NOTICE, added)
+        .Client { id: client, tag } => {
+            s.log.write(log.NOTICE, added)
+            s.answer(client, tag, proto.RESULT_OK)
+        }
     }
+    s.send_request(id, .Listen, 0, proto.request("Listen"))
 }
 
-fn Server.process_backend(mut s: Server, id: u64) needs { System } {
-    while s.backend(id) is .Some(i) {
-        let role = s.backends[i].role
-        if role == .Tunnel { return }
-        let taken = try { proto.take_packet(mut s.backends[i].conn.input, proto.MAX_MUX_MESSAGE)? } catch {
-            proto.BadLength { why } => {
-                s.drop_backend(id, why)
+/// The first remote instance `matches` holds for, or 0.
+fn Server.find_instance(s: Server, matches: (Remote) -> bool) -> u64 {
+    let found: Option<u64> = .None
+    let places: Vec<u64> = [r.place for r in s.remotes]
+    for i in in_order(places) {
+        let r = s.remotes.get_view(i)
+        if r is .Some(r) { if found.is_none() && r.listener && !r.is_unix && r.state != .Dialing && matches(r) { found = .Some(r.id) } }
+    }
+    found ?? 0
+}
+
+// ---- Remotes ----
+
+fn Server.send_request(mut s: Server, id: u64, request: Request, tag: u32, message: plist.Dict) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    s.remotes[r].request = request
+    s.remotes[r].conn.output.push_bytes(proto.encode_plist(tag, message))
+    s.flush_remote(id)
+}
+
+/// Opens a connection to an instance on behalf of a client and sends `message` there.
+fn Server.forward(mut s: Server, client: u64, request: Request, kind: str, tag: u32, device: u32, message: plist.Dict) needs { System } fails { Refused } {
+    let instance = proto.remote_of(device)
+    let found: Option<u64> = .None
+    if instance == 0 {
+        found = s.connect_local()
+    } else if !s.too_many_dials() {
+        for r in s.remotes {
+            if r.instance == instance && r.listener && r.state == .Listening {
+                let made = new_remote(-1, instance)
+                made.state = .Dialing
+                made.is_unix = false
+                made.host = r.host.clone()
+                made.port = r.port
+                found = .Some(s.add_remote(move made))
+                break
+            }
+        }
+    }
+    let .Some(id) = found else { fail Refused { code: proto.RESULT_BADCOMMAND } }
+    let .Some(r) = s.remote(id) else { return }
+    s.remotes[r].client = .Some(client)
+    s.remotes[r].kind = kind.clone()
+    let dialing = s.remotes[r].state == .Dialing
+    if !dialing && request == .Connect { s.remotes[r].state = .Connecting }
+    if s.client(client) is .Some(c) {
+        s.remotes[r].replaces = s.clients[c].remote
+        s.clients[c].remote = id
+        if dialing { s.clients[c].state = .Waiting }
+        s.clients[c].connect_device = device
+    }
+    if dialing { s.start_dial(id, false) } else { s.replace(id) }
+    s.send_request(id, request, tag, message)
+}
+
+/// Closes the connection for a client's earlier request, now that `id` takes its place.
+fn Server.replace(mut s: Server, id: u64) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    let old = s.remotes[r].replaces
+    s.remotes[r].replaces = 0
+    s.dispose(old)
+}
+
+fn Server.remote_ready(mut s: Server, id: u64, revents: i16) needs { System } {
+    if revents & posix.POLLOUT != 0 { s.flush_remote(id) }
+    if revents & ~posix.POLLOUT == 0 { return }
+    let .Some(r) = s.remote(id) else { return }
+    let client = s.remotes[r].client ?? 0
+    let connected = s.remotes[r].state == .Connected
+    let fd = s.remotes[r].conn.fd
+    let failed: i32 = 0
+    let got = try {
+        if s.remotes[r].half_open { Option<u64>.Some(0) }
+        else if connected {
+            let .Some(c) = s.client(client) else { return }
+            posix.read_more(fd, mut s.scratch, mut s.clients[c].conn.output)?
+        } else { posix.read_more(fd, mut s.scratch, mut s.remotes[r].conn.input)? }
+    } catch {
+        std.os.Errno { code } => {
+            failed = code
+            .Some(0)
+        }
+    }
+    if got is .None && revents & posix.HANGUP != 0 { got = .Some(0) }
+    let .Some(n) = got else { return }
+    if n > 0 {
+        s.remotes[r].last_active = posix.now_ms()
+        if connected { s.flush_client(client) } else { s.process_remote(id) }
+        return
+    }
+    if connected {
+        // As in the original, the end of the device's data is not passed on. The client finds out
+        // when the connection is gone completely.
+        if failed == 0 && !s.remotes[r].half_open {
+            s.remotes[r].half_open = true
+            return
+        }
+        if failed != 0 { s.log.write(log.ERROR, "usbmux_remote_process: failed to read from remote (fd $fd) errno=$failed (${posix.error_text(failed)})") }
+        // Data for the client may still be queued.
+        s.remotes[r].eof = true
+        s.remotes[r].conn.output.clear()
+        s.settle(client)
+        return
+    }
+    if failed != 0 { s.log.write(log.ERROR, "Receive from usbmux fd $fd failed: ${posix.error_text(failed)}") }
+    else { s.log.write(log.INFO, "usbmux $fd connection closed") }
+    s.instance_died(id)
+}
+
+fn Server.process_remote(mut s: Server, id: u64) needs { System } {
+    while s.remote(id) is .Some(r) {
+        if s.remotes[r].state == .Connected { return }
+        let taken = try { proto.take_packet(mut s.remotes[r].conn.input, proto.MAX_MUX_MESSAGE)? } catch {
+            proto.BadLength { length } => {
+                let short = length.to_u64() < proto.HEADER_LEN
+                let text = "usbmux ${s.remotes[r].conn.fd} message is too ${if short { "short" } else { "long" }} (${length.to_i32()} bytes)"
+                s.log.write(if short { log.ERROR } else { log.INFO }, text)
+                s.instance_died(id)
                 return
             }
         }
         let .Some(packet) = taken else { return }
-        if packet.version > 1 {
-            s.drop_backend(id, "unsupported protocol version")
-            return
-        }
-        if role != .Listener { s.request_answered(id, packet) }
-        else if s.backends[i].listening { s.device_message(s.backends[i].remote, packet) }
-        else {
-            let result = proto.result_of(packet)
-            if (result ?? 1) != proto.RESULT_OK {
-                s.drop_backend(id, "listen request failed")
-                return
-            }
-            s.backends[i].listening = true
-        }
+        s.remote_message(id, packet)
     }
 }
 
-fn Server.device_message(mut s: Server, remote: u32, packet: proto.Packet) needs { System } {
+fn Server.remote_message(mut s: Server, id: u64, packet: proto.Packet) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    let request = s.remotes[r].request
+    // Only the first message is an answer, even if it cannot be used.
+    if s.remotes[r].state == .Command { s.remotes[r].request = .Nothing }
+    if packet.version > 1 {
+        s.log.write(log.INFO, "remote ${s.remotes[r].conn.fd} version mismatch: expected 0 or 1, got ${packet.version.to_i32()}")
+        return
+    }
+    let client = s.remotes[r].client ?? 0
+    match s.remotes[r].state {
+        .Listening => s.device_message(s.remotes[r].instance, packet)
+        .Connecting => s.connect_answered(id, client, proto.result_of(packet))
+        .Command => match request {
+            .Listen => {
+                let result = proto.result_of(packet)
+                if result == proto.RESULT_OK { s.remotes[r].state = .Listening }
+                else { s.log.write(log.ERROR, "remote_handle_command_result: ERROR: command returned error $result") }
+            }
+            .Forward => s.reply(client, proto.encode(packet.version, packet.message, packet.tag, packet.payload))
+            _ => s.log.write(log.ERROR, "remote_handle_command_result: ERROR: Unexpected message received in command state.")
+        }
+        _ => {}
+    }
+}
+
+fn Server.connect_answered(mut s: Server, id: u64, client: u64, result: u32) needs { System } {
+    s.log.write(log.DEBUG, "remote_handle_command_result: got result ${result.to_i32()} for Connect request from remote")
+    let .Some(c) = s.client(client) else { return }
+    if s.clients[c].state != .Connecting {
+        s.log.write(log.ERROR, "client_notify_connect when client ${s.clients[c].conn.fd} is not in CONNECTING1 state")
+        if result == proto.RESULT_OK { s.log.write(log.ERROR, "client_or_events to client ${s.clients[c].conn.fd} not in CONNECTED state") }
+        return
+    }
+    if result != proto.RESULT_OK {
+        s.answer(client, s.clients[c].connect_tag, result)
+        return
+    }
+    let .Some(r) = s.remote(id) else { return }
+    // Either side may have sent data already.
+    s.remotes[r].state = .Connected
+    s.clients[c].state = .Connected
+    s.remotes[r].conn.output.push_bytes(s.clients[c].conn.input)
+    s.clients[c].conn.input = std.bytes.Bytes.new()
+    s.clients[c].conn.output.push_bytes(proto.encode_result(s.clients[c].proto, s.clients[c].connect_tag, result))
+    s.clients[c].conn.output.push_bytes(s.remotes[r].conn.input)
+    s.remotes[r].conn.input = std.bytes.Bytes.new()
+    s.flush_client(client)
+    s.flush_remote(id)
+}
+
+fn Server.flush_remote(mut s: Server, id: u64) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    let fd = s.remotes[r].conn.fd
+    if fd < 0 || s.remotes[r].conn.output.is_empty() { return }
+    try { posix.write_some(fd, mut s.remotes[r].conn.output)? } catch {
+        std.os.Errno { code } => {
+            s.log.write(log.ERROR, "Send to remote fd $fd failed: -1 ${posix.error_text(code)}")
+            s.dispose(id)
+            return
+        }
+    }
+    if s.remotes[r].state == .Connected { s.settle(s.remotes[r].client ?? 0) }
+}
+
+/// Drops a remote and, as in the original, every other connection to the same instance.
+fn Server.instance_died(mut s: Server, id: u64) needs { System } {
+    let .Some(r) = s.remote(id) else { return }
+    let instance = s.remotes[r].instance
+    let dead: Vec<u64> = [other.id for other in s.remotes if other.id == id || (other.instance == instance && other.state != .Dialing)]
+    for other in dead { s.dispose(other) }
+}
+
+/// Closes a remote and the client it was made for. If it is a remote instance, its devices are
+/// gone. The original keeps those of the local usbmuxd.
+fn Server.dispose(mut s: Server, id: u64) needs { System } {
+    let .Some(i) = s.remote(id) else { return }
+    let related: Vec<u64> = [d.id for d in s.dials if d.remote == id]
+    for dial in related { s.remove_dial(dial) }
+    let .Some(r) = s.remotes.try_remove(i) else { return }
+    if r.state != .Dialing { s.log.write(log.INFO, "usbmux_remote_dispose: Disconnecting remote ${pointer(id)} fd ${r.conn.fd}") }
+    posix.close(r.conn.fd)
+    let instance = r.listener && !r.is_unix && r.state != .Dialing
+    if instance {
+        let gone: Vec<u32> = [d.id for d in s.devices if proto.remote_of(d.id) == r.instance]
+        for device in gone { s.detach(device) }
+    }
+    s.dispose(r.replaces)
+    if s.client(r.client ?? 0) is .Some(c) {
+        // Unless another connection is taking this one's place.
+        if s.clients[c].remote == id {
+            s.clients[c].remote = 0
+            s.close_client(r.client ?? 0)
+        }
+    }
+    if instance { s.log.write(log.NOTICE, "NOTE: remote ${r.host}:${r.port} is no longer available.") }
+}
+
+// ---- Devices ----
+
+fn Server.device_message(mut s: Server, instance: u32, packet: proto.Packet) needs { System } {
     // Checked first, so that a remote cannot keep us busy with parsing.
     if packet.payload.len() > MAX_DEVICE_MESSAGE {
-        s.log.write(log.WARNING, "ignoring oversized device message from remote $remote")
+        s.log.write(log.WARNING, "Ignoring a device message of ${packet.payload.len()} bytes from remote id $instance")
         return
     }
-    let .Some(event) = proto.device_event(packet) else {
-        s.log.write(log.DEBUG, "ignoring message ${packet.message} from remote $remote")
-        return
-    }
+    let .Some(event) = proto.device_event(packet) else { return }
     match move event {
-        .Detached(own) => {
-            if proto.map_id(remote, own) is .Some(id) { s.detach(id) }
-        }
+        .Detached(own) => s.detach(proto.map_id(instance, own))
         .Attached { id: own, device } => {
-            let .Some(id) = proto.map_id(remote, own) else {
-                s.log.write(log.WARNING, "ignoring device with unmappable ID $own on remote $remote")
-                return
-            }
-            let place = s.device_place(id)
-            let known = place < s.devices.len() && s.devices[place].id == id
+            let id = proto.map_id(instance, own)
+            let known = s.device(id)
             let count: u64 = 0
-            for d in s.devices { if proto.remote_of(d.id) == remote { count += 1 } }
-            if !known && count >= MAX_DEVICES_PER_INSTANCE {
-                s.log.write(log.WARNING, "too many devices on remote $remote; ignoring another")
+            for d in s.devices { if proto.remote_of(d.id) == instance { count += 1 } }
+            if known.is_none() && count >= MAX_DEVICES_PER_INSTANCE {
+                s.log.write(log.WARNING, "Too many devices on remote id $instance. Ignoring another.")
                 return
             }
             let dict = with_id(device, id)
-            s.log.write(log.INFO, "device ${hex_id(id)} attached")
-            for proto_version in [0u32, 1] { s.broadcast(proto_version, proto.encode_attached(proto_version, id, dict)) }
-            // Sending to clients changes no devices, so the place is still right.
-            if known { s.devices[place].dict = move dict }
-            else { s.devices.insert(place, Device { id, dict }) ?? () }
+            if known is .Some(i) { s.devices[i].dict = dict.clone() } else { s.devices.push(Device { id, dict: dict.clone() }) }
+            s.log.write(log.DEBUG, "client_device_add")
+            for version in [0u32, 1] { s.broadcast(version, proto.encode_attached(version, id, dict)) }
         }
     }
 }
@@ -709,298 +960,225 @@ fn with_id(device: plist.Dict, id: u32) -> plist.Dict {
     out
 }
 
-pub fn hex_id(id: u32) -> str { "0x${std.text.fmt_hex_u64(id.to_u64(), 8)}" }
-
 fn Server.detach(mut s: Server, id: u32) needs { System } {
-    let place = s.device_place(id)
-    if place >= s.devices.len() || s.devices[place].id != id { return }
-    let _ = s.devices.try_remove(place)
-    s.log.write(log.INFO, "device ${hex_id(id)} detached")
-    for proto_version in [0u32, 1] { s.broadcast(proto_version, proto.encode_detached(proto_version, id)) }
+    if s.device(id) is .Some(i) { let _ = s.devices.try_remove(i) }
+    s.log.write(log.DEBUG, "client_device_remove: id ${id.to_i32()}")
+    // Clients are told even about devices they never heard of.
+    for version in [0u32, 1] { s.broadcast(version, proto.encode_detached(version, id)) }
 }
 
 /// Sends a message to everyone listening for devices with this version of the protocol.
 fn Server.broadcast(mut s: Server, version: u32, message: std.bytes.Bytes) needs { System } {
-    let listening: Vec<u64> = [c.id for c in s.clients if c.state == .Listening && c.proto == version]
+    let listening: Vec<u64> = [c.id for c in s.clients if c.state is .Listening { .. } && c.proto == version]
     for id in listening { s.reply(id, message) }
-}
-
-fn Server.request_answered(mut s: Server, id: u64, packet: proto.Packet) needs { System } {
-    let .Some(b) = s.backend(id) else { return }
-    let (client, tag) = (s.backends[b].client, s.backends[b].tag)
-    if s.backends[b].role == .Forward {
-        s.remove_backend(id)
-        s.reply(client, proto.encode(packet.version, packet.message, tag, packet.payload))
-        s.resume_client(client)
-        return
-    }
-    let result = proto.result_of(packet) ?? proto.RESULT_CONNREFUSED
-    if result != proto.RESULT_OK {
-        s.remove_backend(id)
-        s.finish_request(client, tag, result)
-        return
-    }
-    let .Some(c) = s.client(client) else {
-        s.remove_backend(id)
-        return
-    }
-    // Either side may have sent data already.
-    s.backends[b].role = .Tunnel
-    s.clients[c].state = .Tunnel(id)
-    s.backends[b].conn.output.push_bytes(s.clients[c].conn.input)
-    s.clients[c].conn.input = std.bytes.Bytes.new()
-    s.clients[c].conn.output.push_bytes(proto.encode_result(s.clients[c].proto, tag, result))
-    s.clients[c].conn.output.push_bytes(s.backends[b].conn.input)
-    s.backends[b].conn.input = std.bytes.Bytes.new()
-    s.flush_client(client)
-    s.flush_backend(id)
-}
-
-fn Server.flush_backend(mut s: Server, id: u64) needs { System } {
-    let .Some(i) = s.backend(id) else { return }
-    if s.backends[i].conn.fd < 0 { return }
-    try { posix.write_some(s.backends[i].conn.fd, mut s.backends[i].conn.output)? } catch {
-        std.os.Errno { code } => {
-            s.drop_backend(id, "write failed: ${posix.error_text(code)}")
-            return
-        }
-    }
-    if s.backends[i].role == .Tunnel { s.settle(s.backends[i].client) }
-}
-
-/// Handles the end of a backend connection.
-fn Server.drop_backend(mut s: Server, id: u64, reason: str) needs { System } {
-    let .Some(i) = s.backend(id) else { return }
-    let (client, tag, remote) = (s.backends[i].client, s.backends[i].tag, s.backends[i].remote)
-    match s.backends[i].role {
-        .Tunnel => {
-            // Data for the client may still be queued.
-            s.backends[i].eof = true
-            s.backends[i].conn.output.clear()
-            s.settle(client)
-        }
-        .Connect | .Forward => {
-            s.log.write(log.ERROR, "request to remote $remote failed: $reason")
-            s.remove_backend(id)
-            s.finish_request(client, tag, proto.RESULT_CONNREFUSED)
-        }
-        .Listener => {
-            if s.backends[i].endpoint is .Some(e) { s.log.write(log.NOTICE, "remote \"${e.host}\" port ${e.port} gone: $reason") }
-            else {
-                s.log.write(log.WARNING, "local usbmuxd gone: $reason")
-                s.local_retry = posix.now_ms() + RETRY
-            }
-            s.remove_backend(id)
-            let gone: Vec<u32> = [d.id for d in s.devices if proto.remote_of(d.id) == remote]
-            for device in gone { s.detach(device) }
-            // The listener is gone, so this cannot recurse any further.
-            let related: Vec<u64> = [b.id for b in s.backends if b.remote == remote && b.role != .Listener]
-            for other in related { s.drop_backend(other, reason) }
-            if client != 0 { s.finish_request(client, tag, proto.RESULT_CONNREFUSED) }
-        }
-    }
 }
 
 // ---- Clients ----
 
 fn Server.accept(mut s: Server) needs { posix.Posix } {
     while s.clients.len() < MAX_CLIENTS {
-        let fd = try {
-            posix.accept(s.listener)?
-        } catch {
+        let fd = try { posix.accept(s.listener)? } catch {
             std.os.Errno { code } => {
                 if code == posix.EAGAIN { return }
                 if code == posix.EINTR { continue }
                 // Most likely out of descriptors; give it time to pass.
-                s.log.write(log.ERROR, "accept failed: ${posix.error_text(code)}")
+                s.log.write(log.ERROR, "accept() failed (${posix.error_text(code)})")
                 s.accept_retry = posix.now_ms() + ACCEPT_RETRY
                 return
             }
         }
-        let id = s.new_id()
-        s.log.write(log.INFO, "client $id connected")
+        let places: Vec<u64> = [c.place for c in s.clients]
+        s.log.write(log.INFO, "New client on fd $fd")
         s.clients.push(Client {
-            id, conn: Conn.new(fd), state: .Command, proto: 0
-            bundle_id: .None, prog_name: .None, library_version: 0, deadline: NEVER
+            id: s.new_id(), place: first_free(places), number: s.next_number, conn: Conn.new(fd), state: .Command
+            proto: 0, info: plist.Dict.new(), remote: 0, connect_tag: 0, connect_device: 0, deadline: NEVER
         })
+        s.next_number = s.next_number.wrapping_add(1)
     }
 }
 
 fn Server.client_ready(mut s: Server, id: u64, revents: i16) needs { System } {
     if revents & posix.POLLOUT != 0 { s.flush_client(id) }
     if revents & ~posix.POLLOUT == 0 { return }
-    let .Some(i) = s.client(id) else { return }
+    let .Some(c) = s.client(id) else { return }
     let hangup = revents & posix.HANGUP != 0
-    let state = s.clients[i].state
-    if state is .Waiting(_) || state is .Closing {
+    let state = s.clients[c].state
+    let fd = s.clients[c].conn.fd
+    if state == .Waiting || state == .Connecting {
         if hangup { s.close_client(id) }
         return
     }
-    let fd = s.clients[i].conn.fd
+    if state is .Listening { at_once } { if at_once { s.wrong_state(id); return } }
+    let failed: i32 = 0
+    let remote = s.clients[c].remote
     let got = try {
-        if state is .Tunnel(backend) {
-            let .Some(b) = s.backend(backend) else { return }
-            posix.read_more(fd, mut s.scratch, mut s.backends[b].conn.output)?
-        } else { posix.read_more(fd, mut s.scratch, mut s.clients[i].conn.input)? }
-    } catch { std.os.Errno { .. } => .Some(0) }
-    if (got ?? 0) == 0 {
-        if got.is_none() && !hangup { return }
-        if state is .Tunnel(_) {
-            // Deliver what the client sent before closing.
-            s.clients[i].deadline = posix.now_ms() + DRAIN_TIMEOUT
-            s.clients[i].conn.output.clear()
-            s.settle(id)
-        } else { s.close_client(id) }
+        if state == .Connected {
+            let .Some(r) = s.remote(remote) else { return }
+            posix.read_more(fd, mut s.scratch, mut s.remotes[r].conn.output)?
+        } else { posix.read_more(fd, mut s.scratch, mut s.clients[c].conn.input)? }
+    } catch {
+        std.os.Errno { code } => {
+            failed = code
+            .Some(0)
+        }
+    }
+    if got is .None && hangup { got = .Some(0) }
+    let .Some(n) = got else { return }
+    if n > 0 {
+        if state == .Connected {
+            // The next poll tells whether a half-open connection still takes data.
+            if s.remote(remote) is .Some(r) { if !s.remotes[r].half_open { s.flush_remote(remote) } }
+        }
+        else if state == .Stuck { s.clients[c].conn.input.clear() }
+        else { s.process_client(id) }
         return
     }
-    if state is .Tunnel(backend) { s.flush_backend(backend) } else { s.process_client(id) }
+    if failed != 0 && state != .Connected { s.log.write(log.ERROR, "Receive from client fd $fd failed: ${posix.error_text(failed)}") }
+    else { s.log.write(log.INFO, "Client $fd connection closed") }
+    if state == .Connected {
+        // Deliver what the client sent before closing.
+        s.clients[c].deadline = posix.now_ms() + DRAIN_TIMEOUT
+        s.clients[c].conn.output.clear()
+        s.settle(id)
+    } else { s.close_client(id) }
 }
 
 fn Server.process_client(mut s: Server, id: u64) needs { System } {
-    while s.client(id) is .Some(i) {
-        if s.clients[i].state != .Command && s.clients[i].state != .Listening { return }
-        let taken = try { proto.take_packet(mut s.clients[i].conn.input, proto.MAX_CLIENT_MESSAGE)? } catch {
-            proto.BadLength { why } => {
-                s.log.write(log.INFO, "client $id: $why")
+    while s.client(id) is .Some(c) {
+        if s.clients[c].state != .Command && !(s.clients[c].state is .Listening { .. }) { return }
+        let taken = try { proto.take_packet(mut s.clients[c].conn.input, proto.MAX_CLIENT_MESSAGE)? } catch {
+            proto.BadLength { length } => {
+                let short = length.to_u64() < proto.HEADER_LEN
+                let text = "Client ${s.clients[c].conn.fd} message is too ${if short { "short" } else { "long" }} (${length.to_i32()} bytes)"
+                s.log.write(if short { log.ERROR } else { log.INFO }, text)
                 s.close_client(id)
                 return
             }
         }
         let .Some(packet) = taken else { return }
-        s.command(id, packet)
+        if s.clients[c].state == .Command { s.command(id, packet) } else { s.wrong_state(id) }
     }
+}
+
+/// A listening client sent something. The original prepares an answer but closes first.
+fn Server.wrong_state(mut s: Server, id: u64) needs { System } {
+    if s.client(id) is .Some(c) { s.log.write(log.ERROR, "Client ${s.clients[c].conn.fd} command received in the wrong state") }
+    s.close_client(id)
 }
 
 /// Queues a message for a client and tries to send it.
 fn Server.reply(mut s: Server, id: u64, message: [u8]) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    if s.clients[i].conn.output.len() + message.len() > MAX_REPLY_BACKLOG {
-        s.log.write(log.WARNING, "client $id does not read its replies; disconnecting it")
+    let .Some(c) = s.client(id) else { return }
+    if s.clients[c].conn.output.len() + message.len() > MAX_REPLY_BACKLOG {
+        s.log.write(log.WARNING, "Client ${s.clients[c].conn.fd} does not read what it is sent. Disconnecting it.")
         s.close_client(id)
         return
     }
-    s.clients[i].conn.output.push_bytes(message)
+    s.clients[c].conn.output.push_bytes(message)
     s.flush_client(id)
 }
 
 fn Server.reply_result(mut s: Server, id: u64, tag: u32, result: u32) needs { System } {
-    if s.client(id) is .Some(i) { s.reply(id, proto.encode_result(s.clients[i].proto, tag, result)) }
-}
-
-/// Answers the request a client was waiting for.
-fn Server.finish_request(mut s: Server, id: u64, tag: u32, result: u32) needs { System } {
-    s.reply_result(id, tag, result)
-    s.resume_client(id)
-}
-
-fn Server.resume_client(mut s: Server, id: u64) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    if s.clients[i].state is .Waiting(_) {
-        s.clients[i].state = .Command
-        s.process_client(id)
-    }
-}
-
-/// Reports an error after which the client's stream cannot be trusted.
-fn Server.reject(mut s: Server, id: u64, tag: u32) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    s.clients[i].state = .Closing
-    s.clients[i].deadline = posix.now_ms() + DRAIN_TIMEOUT
-    s.reply_result(id, tag, proto.RESULT_BADCOMMAND)
+    if s.client(id) is .Some(c) { s.reply(id, proto.encode_result(s.clients[c].proto, tag, result)) }
 }
 
 fn Server.flush_client(mut s: Server, id: u64) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    try { posix.write_some(s.clients[i].conn.fd, mut s.clients[i].conn.output)? } catch {
-        std.os.Errno { .. } => {
+    let .Some(c) = s.client(id) else { return }
+    try { posix.write_some(s.clients[c].conn.fd, mut s.clients[c].conn.output)? } catch {
+        std.os.Errno { code } => {
+            s.log.write(log.ERROR, "Send to client fd ${s.clients[c].conn.fd} failed: -1 ${posix.error_text(code)}")
             s.close_client(id)
             return
         }
     }
-    if s.clients[i].state is .Tunnel(_) { s.settle(id) }
-    else if s.clients[i].state == .Closing && s.clients[i].conn.output.is_empty() { s.close_client(id) }
+    if s.clients[c].state == .Connected { s.settle(id) }
 }
 
-/// Closes a tunnel once one side has ended and its data was delivered.
+/// Closes a device connection once one side has ended and its data was delivered.
 fn Server.settle(mut s: Server, id: u64) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    let .Tunnel(backend) = s.clients[i].state else { return }
-    let .Some(b) = s.backend(backend) else {
-        s.close_client(id)
-        return
-    }
-    if s.backends[b].eof {
-        if s.clients[i].conn.output.is_empty() { s.close_client(id) }
-        else if s.clients[i].deadline == NEVER { s.clients[i].deadline = posix.now_ms() + DRAIN_TIMEOUT }
-    } else if s.clients[i].deadline != NEVER && s.backends[b].conn.output.is_empty() { s.close_client(id) }
+    let .Some(c) = s.client(id) else { return }
+    if s.clients[c].state != .Connected { return }
+    let .Some(r) = s.remote(s.clients[c].remote) else { return }
+    if s.remotes[r].eof {
+        if s.clients[c].conn.output.is_empty() { s.dispose(s.clients[c].remote) }
+        else if s.clients[c].deadline == NEVER { s.clients[c].deadline = posix.now_ms() + DRAIN_TIMEOUT }
+    } else if s.clients[c].deadline != NEVER && s.remotes[r].conn.output.is_empty() { s.close_client(id) }
 }
 
 fn Server.close_client(mut s: Server, id: u64) needs { System } {
     let .Some(i) = s.client(id) else { return }
-    let state = s.clients[i].state
-    if s.clients.try_remove(i) is .Some(c) { posix.close(c.conn.fd) }
-    s.log.write(log.INFO, "client $id disconnected")
-    if state is .Waiting(backend) | .Tunnel(backend) {
-        // An instance being added stays, even if nobody waits for it.
-        if s.backend(backend) is .Some(b) { if s.backends[b].role != .Listener { s.remove_backend(backend) } }
-    }
+    let .Some(c) = s.clients.try_remove(i) else { return }
+    s.log.write(log.INFO, "Disconnecting client ${pointer(id)} fd ${c.conn.fd}")
+    if c.state == .Connecting { s.log.write(log.INFO, "Client died mid-connect, aborting device ${c.connect_device.to_i32()} connection") }
+    posix.close(c.conn.fd)
+    s.dispose(c.remote)
 }
 
 // ---- Commands ----
 
 fn Server.command(mut s: Server, id: u64, packet: proto.Packet) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    let tag = packet.tag
-    if s.clients[i].state != .Command {
-        s.log.write(log.ERROR, "client $id sent a command while listening")
-        s.reject(id, tag)
-        return
+    let .Some(c) = s.client(id) else { return }
+    let (fd, tag) = (s.clients[c].conn.fd, packet.tag)
+    if s.log.on(log.DEBUG) {
+        s.log.write(log.DEBUG, "Client command in fd $fd len ${packet.payload.len() + proto.HEADER_LEN} ver ${packet.version.to_i32()} msg ${packet.message.to_i32()} tag ${tag.to_i32()}")
     }
     if packet.version > 1 {
-        s.log.write(log.INFO, "client $id uses unsupported version ${packet.version}")
+        s.log.write(log.INFO, "Client $fd version mismatch: expected 0 or 1, got ${packet.version.to_i32()}")
         s.reply_result(id, tag, proto.RESULT_BADVERSION)
         return
     }
     try {
         if packet.message == proto.MSG_PLIST {
-            s.clients[i].proto = 1
+            s.clients[c].proto = 1
             let .Some(dict) = plist.parse(packet.payload) else {
-                s.log.write(log.ERROR, "client $id sent an invalid plist")
-                s.reject(id, tag)
-                return
+                s.log.write(log.ERROR, "Could not parse plist from payload!")
+                fail Ignored {}
             }
-            s.clients[i].bundle_id = info_text(dict, "BundleID")
-            s.clients[i].prog_name = info_text(dict, "ProgName")
-            s.clients[i].library_version = dict.get_u32("kLibUSBMuxVersion") ?? 0
-            s.plist_command(id, tag, dict)?
+            let .Some(kind) = dict.get_text("MessageType") else {
+                s.log.write(log.ERROR, "Could not read valid MessageType node from plist!")
+                fail Ignored {}
+            }
+            s.clients[c].info = client_info(dict)
+            s.log.write(log.DEBUG, "client_command: Message is $kind client fd $fd")
+            s.plist_command(id, fd, tag, kind, dict)?
         } else if packet.message == proto.MSG_LISTEN { s.listen(id, tag) }
         else if packet.message == proto.MSG_CONNECT {
             let .Some(dict) = proto.decode_connect(packet.payload) else { fail Refused { code: proto.RESULT_BADCOMMAND } }
             s.connect_device(id, tag, dict)?
-        } else { fail Refused { code: proto.RESULT_BADCOMMAND } }
+        } else {
+            s.log.write(log.ERROR, "Client $fd invalid command ${packet.message.to_i32()}")
+            fail Refused { code: proto.RESULT_BADCOMMAND }
+        }
     } catch {
-        Refused { code } => {
-            s.log.write(log.INFO, "client $id: message ${packet.message} failed with code $code")
-            s.reply_result(id, tag, code)
+        Refused { code } => s.reply_result(id, tag, code)
+        Ignored {} => {
+            if s.client(id) is .Some(c) {
+                s.clients[c].state = .Stuck
+                s.clients[c].conn.input.clear()
+            }
         }
     }
 }
 
-fn info_text(dict: plist.Dict, key: str) -> Option<str> {
-    let text = dict.get_text(key)?
-    let out: str = ""
-    let n: u64 = 0
-    for c in text.chars() {
-        if n == MAX_INFO_CHARS { break }
-        out.push_scalar(c)
-        n += 1
+/// What a client says about itself, for the list of listeners.
+fn client_info(dict: plist.Dict) -> plist.Dict {
+    let info = plist.Dict.new()
+    for key in ["BundleID", "ProgName"] {
+        let .Some(text) = dict.get_text(key) else { continue }
+        let short: str = ""
+        let n: u64 = 0
+        for c in text.chars() {
+            if n == MAX_INFO_CHARS { break }
+            short.push_scalar(c)
+            n += 1
+        }
+        info.text(key, short)
     }
-    .Some(move out)
+    info.number("kLibUSBMuxVersion", dict.number_or("kLibUSBMuxVersion", 0) ?? 0)
+    info
 }
 
-fn Server.plist_command(mut s: Server, id: u64, tag: u32, dict: plist.Dict) needs { System } fails { Refused } {
-    let .Some(kind) = dict.get_text("MessageType") else { fail Refused { code: proto.RESULT_BADCOMMAND } }
-    if s.log.on(log.DEBUG) { s.log.write(log.DEBUG, "client $id: \"$kind\"") }
+fn Server.plist_command(mut s: Server, id: u64, fd: i32, tag: u32, kind: str, dict: plist.Dict) needs { System } fails { Refused, Ignored } {
     if kind == "Listen" { s.listen(id, tag) }
     else if kind == "Connect" { s.connect_device(id, tag, dict)? }
     else if kind == "ListDevices" {
@@ -1008,36 +1186,52 @@ fn Server.plist_command(mut s: Server, id: u64, tag: u32, dict: plist.Dict) need
         for d in s.devices { devices.push(.Table(d.dict.clone())) }
         s.reply_value(id, tag, "DeviceList", .List(move devices))
     }
-    else if kind == "ListListeners" { s.reply_value(id, tag, "ListenerList", s.listener_list()) }
+    else if kind == "ListListeners" { s.reply_value(id, tag, "ListenerList", s.listener_list(id)) }
     else if kind == "Instances" { s.reply_value(id, tag, "Instances", s.instances()) }
     else if kind == "ReadBUID" {
-        // As in the original, ask the instance of the first device.
-        let remote = if s.devices.len() > 0 { proto.remote_of(s.devices[0].id) } else { 0 }
-        s.forward(id, tag, remote, .Forward, proto.request(kind))?
+        // The instance of the first device is asked.
+        let device = if s.devices.len() > 0 { s.devices[0].id & 0xff00_0000 } else { 0 }
+        // If that fails, the client is not told.
+        try { s.forward(id, .Forward, kind, tag, device, proto.request(kind))? } catch { Refused { .. } => s.no_remote(kind, 0) }
     }
-    else if kind == "ReadPairRecord" || kind == "SavePairRecord" || kind == "DeletePairRecord" { s.pair_record(id, tag, dict)? }
+    else if kind == "ReadPairRecord" || kind == "SavePairRecord" || kind == "DeletePairRecord" { s.pair_record(id, tag, kind, dict)? }
     else if kind == "AddInstance" {
-        let a = host_and_port(dict)?
-        let backend = s.add_remote("", a.host, a.port, id, tag)?
-        if s.client(id) is .Some(i) { s.clients[i].state = .Waiting(backend) }
+        let a = s.host_and_port(kind, dict)?
+        try { s.add_instance(a.host, a.host, a.port.to_u16(), .Client { id, tag })? } catch {
+            Refused { code } => {
+                s.log.write(log.ERROR, "Failed to add remote ${a.host}:${a.port}${if code == proto.RESULT_BADDEV { " (already present)" } else { "" }}")
+                fail Refused { code }
+            }
+        }
+        if s.client(id) is .Some(c) { s.clients[c].state = .Waiting }
     }
     else if kind == "RemoveInstance" {
-        let a = host_and_port(dict)?
-        let found: u64 = 0
-        for b in s.backends {
-            if b.endpoint is .Some(e) { if e.host == a.host && e.port == a.port { found = b.id } }
+        let a = s.host_and_port(kind, dict)?
+        let gone = s.find_instance({ r => r.host == a.host && r.port.to_u64() == a.port })
+        if gone == 0 {
+            s.log.write(log.ERROR, "Failed to remove remote ${a.host}:${a.port}")
+            fail Refused { code: proto.RESULT_BADDEV }
         }
-        if found == 0 { fail Refused { code: proto.RESULT_BADDEV } }
-        s.drop_backend(found, "removed")
+        s.log.write(log.NOTICE, "Removed remote ${a.host}:${a.port}")
         s.reply_result(id, tag, proto.RESULT_OK)
+        s.instance_died(gone)
     }
-    else { fail Refused { code: proto.RESULT_BADCOMMAND } }
+    else {
+        s.log.write(log.ERROR, "Unexpected command '$kind' received!")
+        fail Refused { code: proto.RESULT_BADCOMMAND }
+    }
 }
 
-fn host_and_port(dict: plist.Dict) -> address.Address fails { Refused } {
-    let .Some(host) = dict.get_text("HostAddress") else { fail Refused { code: proto.RESULT_BADCOMMAND } }
-    let .Some(port) = dict.get_u16("PortNumber") else { fail Refused { code: proto.RESULT_BADCOMMAND } }
-    address.Address { host, port }
+fn Server.host_and_port(s: Server, kind: str, dict: plist.Dict) -> address.Address needs { posix.Posix } fails { Refused } {
+    let .Some(host) = dict.get_text("HostAddress") else {
+        s.log.write(log.ERROR, "Received $kind request without host address!")
+        fail Refused { code: proto.RESULT_BADCOMMAND }
+    }
+    let .Some(port) = dict.number_or("PortNumber", 0) else {
+        s.log.write(log.ERROR, "Received $kind request without port number!")
+        fail Refused { code: proto.RESULT_BADCOMMAND }
+    }
+    address.Address { host, port: proto.low_u16(port).to_u64() }
 }
 
 fn Server.reply_value(mut s: Server, id: u64, tag: u32, key: str, move value: plist.Value) needs { System } {
@@ -1047,52 +1241,79 @@ fn Server.reply_value(mut s: Server, id: u64, tag: u32, key: str, move value: pl
 }
 
 fn Server.listen(mut s: Server, id: u64, tag: u32) needs { System } {
-    let .Some(i) = s.client(id) else { return }
-    s.clients[i].state = .Listening
-    let version = s.clients[i].proto
+    let .Some(c) = s.client(id) else { return }
+    s.clients[c].state = .Listening { at_once: s.devices.len() > 0 }
+    s.log.write(log.DEBUG, "Client ${s.clients[c].conn.fd} now LISTENING")
+    let version = s.clients[c].proto
     let message = proto.encode_result(version, tag, proto.RESULT_OK)
     for d in s.devices { message.push_bytes(proto.encode_attached(version, d.id, d.dict)) }
     s.reply(id, message)
 }
 
 fn Server.connect_device(mut s: Server, id: u64, tag: u32, dict: plist.Dict) needs { System } fails { Refused } {
-    let .Some(device) = dict.get_u32("DeviceID") else { fail Refused { code: proto.RESULT_BADDEV } }
-    if dict.get_u16("PortNumber").is_none() { fail Refused { code: proto.RESULT_BADCOMMAND } }
+    let .Some(number) = dict.number_or("DeviceID", 0) else {
+        s.log.write(log.ERROR, "Received connect request without device_id!")
+        fail Refused { code: proto.RESULT_BADDEV }
+    }
+    let .Some(port) = dict.number_or("PortNumber", 0) else {
+        s.log.write(log.ERROR, "Received connect request without port number!")
+        fail Refused { code: proto.RESULT_BADCOMMAND }
+    }
+    let device = proto.low_u32(number)
+    let .Some(c) = s.client(id) else { return }
+    s.log.write(log.DEBUG, "Client ${s.clients[c].conn.fd} connection request to device ${device.to_i32()} port ${proto.low_u16(port).swap_bytes()}")
     let message = dict.clone()
     message.number("DeviceID", proto.own_id(device).to_u64())
-    s.forward(id, tag, proto.remote_of(device), .Connect, message)?
+    s.clients[c].connect_tag = tag
+    try { s.forward(id, .Connect, "Connect", 0, device, message)? } catch {
+        Refused { code } => {
+            s.no_remote("Connect", device)
+            fail Refused { code }
+        }
+    }
+    if s.client(id) is .Some(c) { if s.clients[c].state == .Command { s.clients[c].state = .Connecting } }
 }
 
 /// Pair records are handled by the instance the device is attached to, or by the local usbmuxd if
 /// it is not attached.
-fn Server.pair_record(mut s: Server, id: u64, tag: u32, dict: plist.Dict) needs { System } fails { Refused } {
-    let .Some(record) = dict.get_text("PairRecordID") else { fail Refused { code: proto.RESULT_BADCOMMAND } }
-    let remote: u32 = 0
+fn Server.pair_record(mut s: Server, id: u64, tag: u32, kind: str, dict: plist.Dict) needs { System } fails { Ignored } {
+    let .Some(record) = dict.get_text("PairRecordID") else {
+        // The original crashes here.
+        s.log.write(log.ERROR, "Received $kind request without PairRecordID!")
+        fail Ignored {}
+    }
+    let device: u32 = 0
     for d in s.devices {
-        if proto.serial(d.dict) is .Some(serial) {
-            if serial == record {
-                remote = proto.remote_of(d.id)
-                break
-            }
-        }
+        if device == 0 { if proto.serial(d.dict) is .Some(serial) { if serial == record { device = d.id } } }
     }
     let message = dict.clone()
-    if dict.get_u32("DeviceID") is .Some(device) { message.number("DeviceID", proto.own_id(device).to_u64()) }
-    s.forward(id, tag, remote, .Forward, message)?
+    if kind != "SavePairRecord" {
+        message = proto.request(kind)
+        message.text("PairRecordID", record)
+    }
+    try { s.forward(id, .Forward, kind, tag, device, message)? } catch {
+        Refused { .. } => {
+            s.no_remote(kind, device)
+            fail Ignored {}
+        }
+    }
 }
 
-fn Server.listener_list(s: Server) -> plist.Value {
+fn Server.listener_list(s: Server, asking: u64) -> plist.Value {
     let entries: Vec<plist.Value> = []
-    for c in s.clients {
-        if c.state != .Listening { continue }
-        let name = c.prog_name ?? "unknown"
+    let places: Vec<u64> = [c.place for c in s.clients]
+    // The original numbers every listener with the number of the client that asks.
+    let number = if s.client(asking) is .Some(c) { s.clients[c].number } else { 0 }
+    for i in in_order(places) {
+        if !(s.clients[i].state is .Listening { .. }) { continue }
+        let name = s.clients[i].info.get_text("ProgName") ?? "unknown"
         let entry = plist.Dict.new()
         entry.insert("Blacklisted", .Bool(false))
-        if c.bundle_id is .Some(bundle) { entry.text("BundleID", bundle) }
+        if s.clients[i].info.get_text("BundleID") is .Some(bundle) { entry.text("BundleID", bundle) }
         entry.number("ConnType", 0)
-        entry.text("ID String", "${c.id}-$name")
+        entry.text("ID String", "$number-$name")
         entry.text("ProgName", name)
-        entry.number("kLibUSBMuxVersion", c.library_version.to_u64())
+        entry.number("kLibUSBMuxVersion", s.clients[i].info.number_or("kLibUSBMuxVersion", 0) ?? 0)
         entries.push(.Table(move entry))
     }
     .List(move entries)
@@ -1100,24 +1321,24 @@ fn Server.listener_list(s: Server) -> plist.Value {
 
 fn Server.instances(s: Server) -> plist.Value {
     let out = plist.Dict.new()
-    for b in s.backends {
-        if b.role != .Listener || !b.listening { continue }
+    let places: Vec<u64> = [r.place for r in s.remotes]
+    for i in in_order(places) {
+        if !s.remotes[i].listener || s.remotes[i].state != .Listening { continue }
         let entry = plist.Dict.new()
-        entry.insert("IsUnix", .Bool(b.endpoint.is_none()))
-        if b.endpoint is .Some(e) {
-            entry.text("ServiceName", if e.service.len() > 0 { e.service } else { e.host })
-            entry.text("Host", e.host)
-            entry.number("Port", e.port.to_u64())
+        entry.insert("IsUnix", .Bool(s.remotes[i].is_unix))
+        if !s.remotes[i].is_unix {
+            entry.text("ServiceName", s.remotes[i].service)
+            entry.text("Host", s.remotes[i].host)
+            entry.number("Port", s.remotes[i].port.to_u64())
         }
         let serials: Vec<plist.Value> = []
         for d in s.devices {
-            if proto.remote_of(d.id) == b.remote { if proto.serial(d.dict) is .Some(serial) { serials.push(.Text(serial.clone())) } }
+            if proto.remote_of(d.id) != s.remotes[i].instance { continue }
+            if d.dict.table("Properties") is .Some(props) { if props.get("SerialNumber") is .Some(serial) { serials.push(serial.to_owned()) } }
         }
         entry.number("DeviceCount", serials.len())
         entry.insert("Devices", .List(move serials))
-        out.insert("${b.remote}", .Table(move entry))
+        out.insert("${s.remotes[i].instance}", .Table(move entry))
     }
     .Table(move out)
 }
-
-pub fn Server.set_log(mut s: Server, l: log.Log) { s.log = l }

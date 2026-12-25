@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
-/// XML property lists. The parser treats its input as hostile: nesting is limited, entities
-/// declared in the document are never expanded, and anything unexpected refuses the document.
+/// XML property lists, read and written like libplist does. The parser treats its input as
+/// hostile: nesting is limited, entities declared in the document are never expanded, and anything
+/// unexpected refuses the document.
 namespace plist
 
 pub enum Value {
@@ -10,8 +11,8 @@ pub enum Value {
     Negative(i64)
     Bool(bool)
     Data(Vec<u8>)
-    /// Checked but kept as written; the daemon only passes these on.
-    Real(str)
+    Real(f64)
+    /// Checked but kept as text; the daemon only passes these on.
     Date(str)
     List(Vec<Value>)
     Table(Dict)
@@ -27,7 +28,7 @@ pub struct Dict {
 pub struct Bad {}
 
 /// Nesting limit, so hostile input cannot exhaust the stack.
-const MAX_DEPTH: u64 = 128
+const MAX_DEPTH: u64 = 512
 
 pub fn Dict.new() -> Dict { Dict { keys: [], values: [] } }
 
@@ -56,94 +57,157 @@ pub fn Dict.get_text(d: Dict, key: str) -> Option<str> {
     .None
 }
 
-pub fn Dict.get_u64(d: Dict, key: str) -> Option<u64> {
-    if d.get(key) is .Some(v) { if v is .Uint(n) { return .Some(n) } }
-    .None
+/// The number under `key` as libplist gives it: nothing if there is no such entry, `other` if it is
+/// not a number, and negative numbers as their two's complement.
+pub fn Dict.number_or(d: Dict, key: str, other: u64) -> Option<u64> {
+    let .Some(v) = d.get(key) else { return .None }
+    .Some(match v {
+        .Uint(n) => n
+        .Negative(n) => n.to_u64()
+        _ => other
+    })
 }
 
-pub fn Dict.get_u32(d: Dict, key: str) -> Option<u32> {
-    let n = d.get_u64(key)?
-    if n <= std.u32.MAX { .Some(n.to_u32()) } else { .None }
-}
-
-pub fn Dict.get_u16(d: Dict, key: str) -> Option<u16> {
-    let n = d.get_u64(key)?
-    if n <= std.u16.MAX { .Some(n.to_u16()) } else { .None }
-}
-
-/// The text at `outer`.`key`.
-pub fn Dict.nested_text(d: Dict, outer: str, key: str) -> Option<str> {
-    if d.get(outer) is .Some(v) { if v is .Table(inner) { return inner.get_text(key) } }
+/// The dictionary under `key`.
+pub fn Dict.table(d: Dict, key: str) -> Option<view Dict> {
+    if d.get(key) is .Some(v) { if v is .Table(inner) { return .Some(inner) } }
     .None
 }
 
 // ---- Reading ----
 
-struct Reader { scan: xml.Scanner }
+struct Reader { b: Vec<u8>, at: u64 }
 
-fn is_space(b: [u8]) -> bool {
-    for c in b { if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false } }
+@derive(Copy, Eq)
+enum Kind { Start, End, Empty }
+
+/// A tag, and what it is the start or end of.
+struct Tag { kind: Kind, name: str }
+
+fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn Reader.starts(r: Reader, text: str) -> bool {
+    r.at + text.len() <= r.b.len() && r.b.view_of()[r.at..r.at + text.len()].eq(text)
+}
+
+/// Skips `text` if it is next.
+fn Reader.skip(mut r: Reader, text: str) -> bool {
+    if !r.starts(text) { return false }
+    r.at += text.len()
     true
 }
 
-/// The next token, or `None` at the end of the document.
-fn Reader.token(mut r: Reader) -> Option<xml.Token> fails { Bad } {
-    let step = try { r.scan.next()? } catch { _ => fail Bad {} }
-    match step {
-        .Token(token) => .Some(token)
-        .NeedMore => fail Bad {}
-        .Eof => .None
+/// Moves to the next `text`.
+fn Reader.find(mut r: Reader, text: str) fails { Bad } {
+    while !r.starts(text) {
+        if r.at >= r.b.len() { fail Bad {} }
+        r.at += 1
     }
 }
 
-/// The next tag. Only white space, comments and declarations may come before it.
-fn Reader.tag(mut r: Reader) -> Option<xml.Token> fails { Bad } {
-    while r.token()? is .Some(t) {
-        match t.kind {
-            .StartTag | .EndTag | .EmptyTag => return .Some(t)
-            .Text => { if !is_space(t.content(r.scan.buffer())) { fail Bad {} } }
-            .Cdata => fail Bad {}
-            .Comment | .Pi | .Declaration => {}
+/// Moves to the next `one` or `other` that is not in quotes.
+fn Reader.unquoted(mut r: Reader, one: str, other: str) fails { Bad } {
+    let quoted = false
+    while quoted || (!r.starts(one) && !r.starts(other)) {
+        if r.at >= r.b.len() { fail Bad {} }
+        if r.b[r.at] == '"' { quoted = !quoted }
+        r.at += 1
+    }
+}
+
+fn Reader.skip_past(mut r: Reader, text: str) fails { Bad } {
+    r.find(text)?
+    r.at += text.len()
+}
+
+fn Reader.skip_space(mut r: Reader) { while r.at < r.b.len() && space(r.b[r.at]) { r.at += 1 } }
+
+fn Reader.text(r: Reader, start: u64, end: u64) -> str fails { Bad } {
+    std.text.from_utf8_slice(r.b.view_of()[start..end]) catch { _ => fail Bad {} }
+}
+
+/// The next tag, or `None` at the end of the document. Only white space, comments and
+/// declarations may come before it.
+fn Reader.tag(mut r: Reader) -> Option<Tag> fails { Bad } {
+    r.skip_space()
+    while r.at < r.b.len() {
+        if r.skip("<?") {
+            r.at -= 1
+            r.unquoted("?>", "?>")?
+            r.at += 2
         }
+        else if r.skip("<!--") { r.skip_past("-->")? }
+        else if r.skip("<!DOCTYPE") {
+            r.unquoted(">", "[")?
+            r.skip_past(if r.starts("[") { "]>" } else { ">" })?
+        }
+        else if r.skip("<") { return .Some(r.tag_after_bracket()?) }
+        else { fail Bad {} }
+        r.skip_space()
     }
     .None
 }
 
-fn Reader.name(r: Reader, t: xml.Token) -> str fails { Bad } {
-    std.text.from_utf8_slice(t.local(r.scan.buffer())) catch { _ => fail Bad {} }
+fn Reader.tag_after_bracket(mut r: Reader) -> Tag fails { Bad } {
+    let end = r.skip("/")
+    let start = r.at
+    while r.at < r.b.len() && !space(r.b[r.at]) && r.b[r.at] != '<' && r.b[r.at] != '>' { r.at += 1 }
+    let stop = r.at
+    // The name ends here; attributes, whose values may contain anything, are skipped.
+    r.unquoted(">", "<")?
+    if stop == start || !r.starts(">") { fail Bad {} }
+    let empty = r.b[r.at - 1] == '/'
+    if empty && stop == r.at { stop -= 1 }
+    r.at += 1
+    Tag { kind: if end { .End } else if empty { .Empty } else { .Start }, name: before_nul(r.text(start, stop)?) }
 }
 
-/// Text up to the end tag of the element `t` started.
-fn Reader.content(mut r: Reader, t: xml.Token, name: str, cdata: bool) -> str fails { Bad } {
+/// Tags and keys end at a NUL in libplist.
+fn before_nul(text: str) -> str { text[0..text.find("\0") ?? text.len()].clone() }
+
+/// The text up to the end of the element `t` started.
+fn Reader.content(mut r: Reader, t: Tag) -> str fails { Bad } {
     let out = std.bytes.Bytes.new()
-    if t.kind is .StartTag {
-        while true {
-            let .Some(next) = r.token()? else { fail Bad {} }
-            match next.kind {
-                .Text => unescape(next.content(r.scan.buffer()), mut out)?
-                .Cdata => {
-                    if !cdata { fail Bad {} }
-                    out.push_bytes(next.content(r.scan.buffer()))
-                }
-                .EndTag => {
-                    if r.name(next)? != name { fail Bad {} }
-                    break
-                }
-                .StartTag | .EmptyTag => fail Bad {}
-                .Comment | .Pi | .Declaration => {}
-            }
+    let parts: u64 = 0
+    while t.kind == .Start {
+        let start = r.at
+        r.find("<")?
+        if r.at > start {
+            let text = r.b.view_of()[start..r.at]
+            if t.name == "data" { out.push_bytes(text) } else { unescape(text, mut out)? }
+            parts += 1
+        }
+        if r.skip("<!--") { r.skip_past("-->")? }
+        else if r.skip("<![CDATA[") {
+            let from = r.at
+            r.find("]]>")?
+            out.push_bytes(r.b.view_of()[from..r.at])
+            parts += 1
+            r.at += 3
+        }
+        else {
+            if !r.skip("</") || !r.skip(t.name) { fail Bad {} }
+            r.skip_space()
+            if !r.skip(">") { fail Bad {} }
+            break
         }
     }
+    // libplist does not decode data that is in more than one part.
+    if t.name == "data" && parts > 1 { return "" }
     out.to_str() catch { _ => fail Bad {} }
 }
 
-/// Resolves character references and the five predefined entities. Others stand for nothing.
+/// Resolves character references and the five predefined entities. Others are errors.
 fn unescape(raw: [u8], mut out: std.bytes.Bytes) fails { Bad } {
     let at: u64 = 0
     while at < raw.len() {
         let amp = std.bytes.find_byte(raw, at, raw.len(), '&')
         out.push_bytes(raw[at..amp])
         if amp == raw.len() { return }
+        if amp + 1 == raw.len() {
+            out.push_byte('&')
+            return
+        }
         let end = std.bytes.find_byte(raw, amp, raw.len(), ';')
         if end == raw.len() { fail Bad {} }
         let name = std.text.from_utf8_slice(raw[amp + 1..end]) catch { _ => fail Bad {} }
@@ -153,130 +217,211 @@ fn unescape(raw: [u8], mut out: std.bytes.Bytes) fails { Bad } {
         else if name == "quot" { out.push_byte('"') }
         else if name == "apos" { out.push_byte('\'') }
         else if name.starts_with("#") {
-            let hex = name.starts_with("#x")
+            let hex = name.starts_with("#x") || name.starts_with("#X")
             let digits = raw[amp + (if hex { 3 } else { 2 })..end]
             let from: u64 = 0
             let c = std.bytes.parse_u64(digits, if hex { 16 } else { 10 }, mut from) catch { _ => fail Bad {} }
             if from != digits.len() || !valid_char(c) { fail Bad {} }
             let _ = out.push_scalar(c.to_u32())
         }
-        else if name.len() == 0 { fail Bad {} }
+        else { fail Bad {} }
         at = end + 1
     }
 }
 
-/// Whether XML 1.0 allows the character.
-fn valid_char(c: u64) -> bool {
-    c == 9 || c == 10 || c == 13 || (c >= 0x20 && c < 0xd800) || (c >= 0xe000 && c < 0xfffe) || (c >= 0x10000 && c <= 0x10ffff)
+fn valid_char(c: u64) -> bool { (c > 0 && c < 0xd800) || (c >= 0xe000 && c <= 0x10ffff) }
+
+/// `text` without the white space around it.
+fn trimmed(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && space(text.byte(start)) { start += 1 }
+    while end > start && space(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
 }
 
-fn integer(text: str) -> Value fails { Bad } {
-    let b: [u8] = text
+/// A number as `strtoull` reads it: `0x` starts a hexadecimal number, another leading 0 an octal one.
+fn integer(raw: str) -> Value fails { Bad } {
+    let text = trimmed(raw)
     let negative = text.starts_with("-")
-    let hex = text.starts_with("0x")
-    let from: u64 = if hex { 2 } else if negative || text.starts_with("+") { 1 } else { 0 }
+    if negative || text.starts_with("+") { text = trimmed(text[1..text.len()]) }
+    let hex = text.starts_with("0x") || text.starts_with("0X")
+    let from: u64 = if hex { 2 } else { 0 }
+    let b: [u8] = text
+    let base: u8 = if hex { 16 } else if b.len() > 1 && b[0] == '0' { 8 } else { 10 }
     if from == b.len() { fail Bad {} }
-    let n = std.bytes.parse_u64(b, if hex { 16 } else { 10 }, mut from) catch { _ => fail Bad {} }
+    let n = std.bytes.parse_u64(b, base, mut from) catch { _ => fail Bad {} }
     if from != b.len() { fail Bad {} }
     if !negative || n == 0 { return .Uint(n) }
     if n > 1 << 63 { fail Bad {} }
     .Negative(0u64.wrapping_sub(n).to_i64())
 }
 
-fn is_date(text: str) -> bool {
-    let shape = "0000-00-00T00:00:00Z"
-    if text.len() != shape.len() { return false }
+fn real(raw: str) -> f64 fails { Bad } {
+    let text = trimmed(raw)
     for i in 0..text.len() {
         let c = text.byte(i)
-        let want = shape.byte(i)
-        if want == '0' { if c < '0' || c > '9' { return false } } else if c != want { return false }
+        if (c < '0' || c > '9') && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E' { fail Bad {} }
     }
-    true
+    let n = std.num.parse_f64(text) catch { _ => fail Bad {} }
+    // Neither infinite nor too small for full precision.
+    if n - n != 0.0 || (n != 0.0 && n < 2.2250738585072014e-308 && n > -2.2250738585072014e-308) { fail Bad {} }
+    n
 }
 
-fn data(text: str) -> Vec<u8> fails { Bad } {
-    let compact = std.bytes.Bytes.with_capacity(text.len())
+/// `YYYY-MM-DDThh:mm:ssZ`. Days that a month does not have run into the next one, and leading
+/// zeros are added where they are missing. Whatever follows is ignored.
+fn date(text: str) -> str fails { Bad } {
+    let ends = "--T::Z"
+    let most: Vec<i64> = [9999, 12, 31, 23, 59, 60]
+    let part: Vec<i64> = []
+    let at: u64 = 0
+    for i in 0..6 {
+        let n: i64 = 0
+        while at < text.len() && space(text.byte(at)) { at += 1 }
+        let start = at
+        while at < text.len() && at < start + (if i == 0 { 4 } else { 2 }) && text.byte(at) >= '0' && text.byte(at) <= '9' {
+            n = n * 10 + (text.byte(at) - '0').to_i64()
+            at += 1
+        }
+        if at == start || n > most[i] || at == text.len() || text.byte(at) != ends.byte(i) { fail Bad {} }
+        part.push(n)
+        at += 1
+    }
+    if part[1] == 0 { fail Bad {} }
+    let seconds = part[3] * 3600 + part[4] * 60 + part[5]
+    let (y, m, d) = civil(days(part[0], part[1], 1) + part[2] - 1 + seconds / 86400)
+    seconds = seconds % 86400
+    "${zeros(y, 4)}-${zeros(m, 2)}-${zeros(d, 2)}T${zeros(seconds / 3600, 2)}:${zeros(seconds / 60 % 60, 2)}:${zeros(seconds % 60, 2)}Z"
+}
+
+fn zeros(n: i64, width: u64) -> str {
+    let text = "$n"
+    if text.len() < width { "${"0".repeat(width - text.len())}$text" } else { text }
+}
+
+/// Days since 1 March of the year 0.
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month < 3 { year + 399 } else { year + 400 }
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 1 - 146097
+}
+
+/// The opposite of `days`.
+fn civil(day: i64) -> (i64, i64, i64) {
+    let n = day + 146097
+    let era = n / 146097
+    let doe = n - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 - 400 + (if month < 3 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+const PAD: u32 = 64
+const SKIP: u32 = 65
+
+fn base64_value(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() + 52 }
+    if c == '+' { 62 } else if c == '/' { 63 } else if c == '=' { PAD } else { SKIP }
+}
+
+/// Base64 as libplist reads it: other characters are skipped and an incomplete group is dropped.
+fn data(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let group: Vec<u32> = [0, 0, 0, 0]
+    let filled: u64 = 0
     for i in 0..text.len() {
-        let c = text.byte(i)
-        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { compact.push_byte(c) }
+        let v = base64_value(text.byte(i))
+        if v == SKIP { continue }
+        group[filled] = v
+        filled += 1
+        if filled < 4 { continue }
+        filled = 0
+        let bits = ((group[0] & 63) << 18) | ((group[1] & 63) << 12) | ((group[2] & 63) << 6) | (group[3] & 63)
+        for k in 0..3 {
+            if group[k] < PAD && group[k + 1] < PAD { out.push(((bits >> (16 - 8 * k.to_u32())) & 255).to_u8()) }
+        }
     }
-    std.enc.base64_decode_vec(compact, .Standard) catch { _ => fail Bad {} }
+    out
 }
 
-fn Reader.value(mut r: Reader, t: xml.Token, depth: u64) -> Value fails { Bad } {
-    if t.kind is .EndTag { fail Bad {} }
-    let name = r.name(t)?
-    if name == "dict" { return .Table(r.dict(t, depth)?) }
-    if name == "array" {
+fn Reader.value(mut r: Reader, t: Tag, depth: u64) -> Value fails { Bad } {
+    if t.kind == .End { fail Bad {} }
+    if t.name == "dict" { return .Table(r.dict(t, depth)?) }
+    if t.name == "array" {
         if depth >= MAX_DEPTH { fail Bad {} }
         let items: Vec<Value> = []
-        while t.kind is .StartTag {
+        while t.kind == .Start {
             let .Some(next) = r.tag()? else { fail Bad {} }
-            if next.kind is .EndTag {
-                if r.name(next)? != name { fail Bad {} }
+            if next.kind == .End {
+                if next.name != "array" { fail Bad {} }
                 break
             }
             items.push(r.value(next, depth + 1)?)
         }
         return .List(move items)
     }
-    let text = r.content(t, name, name == "string")?
-    if name == "string" { return .Text(move text) }
-    if name == "integer" { return integer(text)? }
-    if name == "true" { return .Bool(true) }
-    if name == "false" { return .Bool(false) }
-    if name == "data" { return .Data(data(text)?) }
-    if name == "real" {
-        let _ = std.num.parse_f64(text) catch { _ => fail Bad {} }
-        return .Real(move text)
-    }
-    if name == "date" && is_date(text) { return .Date(move text) }
+    let text = r.content(t)?
+    // What is inside these does not matter to libplist.
+    if t.name == "true" { return .Bool(true) }
+    if t.name == "false" { return .Bool(false) }
+    // A key where a value belongs counts as text.
+    if t.name == "string" || t.name == "key" { return .Text(move text) }
+    if t.name == "integer" { return integer(text)? }
+    if t.name == "data" { return .Data(data(before_nul(text))) }
+    if t.name == "real" { return .Real(real(text)?) }
+    if t.name == "date" { return .Date(date(text)?) }
     fail Bad {}
 }
 
-fn Reader.dict(mut r: Reader, t: xml.Token, depth: u64) -> Dict fails { Bad } {
+fn Reader.dict(mut r: Reader, t: Tag, depth: u64) -> Dict fails { Bad } {
     if depth >= MAX_DEPTH { fail Bad {} }
     let out = Dict.new()
-    while t.kind is .StartTag {
+    while t.kind == .Start {
         let .Some(next) = r.tag()? else { fail Bad {} }
-        let name = r.name(next)?
-        if next.kind is .EndTag {
-            if name != "dict" { fail Bad {} }
+        if next.kind == .End {
+            if next.name != "dict" { fail Bad {} }
             break
         }
-        if name != "key" { fail Bad {} }
-        let key = r.content(next, name, true)?
+        // Like libplist, refuse a key written as `<key/>`.
+        if next.name != "key" || next.kind == .Empty { fail Bad {} }
+        let key = before_nul(r.content(next)?)
         let .Some(item) = r.tag()? else { fail Bad {} }
+        // A last key without a value is dropped.
+        if item.kind == .End {
+            if item.name != "dict" { fail Bad {} }
+            break
+        }
         out.insert(key, r.value(item, depth + 1)?)
     }
     out
 }
 
-/// Parses an XML property list whose root is a dictionary.
+/// Parses an XML property list. A root that is not a dictionary has no entries that could be asked
+/// for, so it is returned as an empty one.
 pub fn parse(payload: [u8]) -> Option<Dict> {
-    // libusbmuxd implementations may include a trailing NUL.
-    let end = payload.len()
-    while end > 0 && payload[end - 1] == 0 { end -= 1 }
-    if end == 0 { return .None }
-    let r = Reader { scan: xml.Scanner.new() }
-    r.scan.push(payload[0..end])
-    r.scan.finish()
+    let r = Reader { b: payload.to_vec(), at: 0 }
     try { .Some(r.document()?) } catch { Bad {} => .None }
 }
 
 fn Reader.document(mut r: Reader) -> Dict fails { Bad } {
     let .Some(first) = r.tag()? else { fail Bad {} }
-    let wrapped = r.name(first)? == "plist"
+    let wrapped = first.name == "plist"
     let root = if wrapped {
-        if !(first.kind is .StartTag) { fail Bad {} }
+        if first.kind != .Start { fail Bad {} }
         let .Some(t) = r.tag()? else { fail Bad {} }
         t
     } else { first }
-    if r.name(root)? != "dict" || root.kind is .EndTag { fail Bad {} }
-    let out = r.dict(root, 0)?
+    let out = match r.value(root, 0)? {
+        .Table(d) => d
+        _ => Dict.new()
+    }
     if wrapped {
         let .Some(last) = r.tag()? else { fail Bad {} }
-        if !(last.kind is .EndTag) || r.name(last)? != "plist" { fail Bad {} }
+        if last.kind != .End || last.name != "plist" { fail Bad {} }
     }
     if r.tag()? is .Some(_) { fail Bad {} }
     out
@@ -296,9 +441,77 @@ fn indent(mut out: std.bytes.Bytes, depth: u64) {
 }
 
 fn element(mut out: std.bytes.Bytes, name: str, text: str) {
+    if text.len() == 0 {
+        out.push_str("<$name/>")
+        return
+    }
     out.push_str("<$name>")
-    xml.escape_text(mut out, text)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '&' { out.push_str("&amp;") }
+        else { out.push_byte(c) }
+    }
     out.push_str("</$name>")
+}
+
+fn without_zeros(digits: str) -> str {
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    digits[0..end].clone()
+}
+
+/// `n` with 17 significant digits, like C's `%.17g`.
+fn real_text(n: f64) -> str {
+    if n == 0.0 { return "0.0" }
+    // The number is m * 2^e, and so has a finite number of decimal digits.
+    let bits = std.f64.to_bits(n)
+    let field = (bits >> 52) & 0x7ff
+    let m = std.bigint.BigInt.from_u64((bits & 0xf_ffff_ffff_ffff) | (if field == 0 { 0 } else { 1 << 52 }))
+    let e = std.num.max(field, 1)
+    let below: u64 = if e < 1075 { 1075 - e } else { 0 }
+    let whole = if below > 0 { m.mul(std.bigint.BigInt.from_u64(5).pow(below.to_u32())) } else { m.shl(e - 1075) }
+    let digits = whole.to_str()
+    // Where the decimal point is, counted from the first digit.
+    let point = digits.len().to_i64() - below.to_i64()
+    if digits.len() > 17 {
+        let kept: u64 = 0
+        for i in 0..17 { kept = kept * 10 + (digits.byte(i) - '0').to_u64() }
+        let rest = digits[17..digits.len()].clone()
+        let tie = rest.byte(0) == '5' && without_zeros(rest) == "5"
+        if (tie && kept % 2 == 1) || (!tie && rest.byte(0) >= '5') { kept += 1 }
+        digits = "$kept"
+        point += digits.len().to_i64() - 17
+    }
+    digits = without_zeros(digits)
+    let sign = if n < 0.0 { "-" } else { "" }
+    let len = digits.len().to_i64()
+    if point < -3 || point > 17 {
+        let x = point - 1
+        let size = if x < 0 { "${0 - x}" } else { "$x" }
+        let fraction = if len > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "$sign${digits[0..1]}${fraction}e${if x < 0 { "-" } else { "+" }}${if size.len() < 2 { "0" } else { "" }}$size"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((0 - point).to_u64())}$digits" }
+    if point >= len { return "$sign$digits${"0".repeat((point - len).to_u64())}" }
+    "$sign${digits[0..point.to_u64()]}.${digits[point.to_u64()..digits.len()]}"
+}
+
+/// Base64 in lines that get shorter with the depth, like libplist writes it.
+fn write_data(mut out: std.bytes.Bytes, bytes: [u8], depth: u64) {
+    let deep = std.num.min(depth, 8)
+    let room = (76 - 8 * deep) / 4 * 3
+    out.push_str("<data>")
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + room, bytes.len())
+        indent(mut out, deep)
+        out.push_str(std.enc.base64_str(bytes[at..end], .Standard))
+        at = end
+    }
+    indent(mut out, deep)
+    out.push_str("</data>")
 }
 
 fn Value.write(v: Value, mut out: std.bytes.Bytes, depth: u64) {
@@ -307,8 +520,8 @@ fn Value.write(v: Value, mut out: std.bytes.Bytes, depth: u64) {
         .Uint(n) => element(mut out, "integer", "$n")
         .Negative(n) => element(mut out, "integer", "$n")
         .Bool(b) => out.push_str(if b { "<true/>" } else { "<false/>" })
-        .Data(d) => element(mut out, "data", std.enc.base64_str(d, .Standard))
-        .Real(t) => element(mut out, "real", t)
+        .Data(d) => write_data(mut out, d, depth)
+        .Real(n) => element(mut out, "real", real_text(n))
         .Date(t) => element(mut out, "date", t)
         .List(items) => {
             if items.len() == 0 {
@@ -348,5 +561,5 @@ pub fn Dict.encode(d: Dict, mut out: std.bytes.Bytes) {
     out.push_str(HEADER)
     out.push_byte('\n')
     d.write(mut out, 0)
-    out.push_str("\n</plist>")
+    out.push_str("\n</plist>\n")
 }

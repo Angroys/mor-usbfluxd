@@ -33,13 +33,19 @@ pub extern service Posix {
     fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
     fn kevent(queue: i32, @ptr changes: [Kevent], count: i32, events: u64, room: i32, timeout: u64) -> i32 fails { std.os.Errno } = "kevent"
+    fn sigprocmask(how: i32, mut set: u32, old: u64) -> i32 = "sigprocmask"
+    fn sigpending(mut set: u32) -> i32 = "sigpending"
+    fn gettimeofday(@ptr mut out: [u8], zone: u64) -> i32 = "gettimeofday"
+    fn localtime(@ptr seconds: [u8], @ptr mut out: [u8]) -> u64 = "localtime_r"
     fn signal(number: i32, handler: u64) -> u64 = "signal"
     fn c_lstat(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "lstat"
     fn c_chmod(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "chmod"
     fn c_unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn c_rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn c_open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
-    fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn c_access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    fn geteuid() -> u32 = "geteuid"
+    fn getppid() -> i32 = "getppid"
     fn getcwd(@ptr mut out: [u8], size: u64) -> u64 = "getcwd"
     fn c_chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
     fn fork() -> i32 fails { std.os.Errno } = "fork"
@@ -109,13 +115,19 @@ pub fn chdir(path: str) needs { Posix } fails { std.os.Errno } {
     provide { std.mem.Arena } { let _ = Posix.c_chdir(c_text(path)?)? }
 }
 
+/// Whether this program may read and write `path`.
+pub fn usable(path: str) -> bool needs { Posix } {
+    provide { std.mem.Arena } {
+        try { Posix.c_access(c_text(path)?, 6) == 0 } catch { std.os.Errno { .. } => false }
+    }
+}
+
 pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Posix } fails { std.os.Errno } {
     provide { std.mem.Arena } { Posix.c_open(c_text(path)?, flags, mode)? }
 }
 
 pub fn error_text(code: i32) -> str needs { Posix } {
-    let text = Posix.strerror(code).to_str() ?? "unknown error"
-    "$text (os error $code)"
+    Posix.strerror(code).to_str() ?? "Unknown error: $code"
 }
 
 /// Milliseconds on a clock that never goes back.
@@ -254,19 +266,52 @@ pub fn wait(fd: i32, events: i16, timeout_ms: i32) -> bool needs { Posix } {
     (Posix.poll(mut fds, 1, timeout_ms) ?? 0) > 0
 }
 
-const STOP_SIGNALS: [i32; 6] = [1, 2, 3, 15, 30, 31]
+/// SIGINT, SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2 as in the original, and SIGHUP.
+const STOP_SIGNALS: [i32; 6] = [2, 3, 15, 30, 31, 1]
 
-/// Turns the signals that ask a program to stop into events of the returned queue, which becomes
-/// readable when one arrives. Must be called after forking: children don't inherit it.
+/// Keeps the signals that ask a program to stop waiting, also in child processes, until
+/// `stop_queue` is asked for them.
+pub fn hold_signals() needs { Posix } {
+    let set: u32 = 0
+    for number in STOP_SIGNALS { set |= 1u32 << (number - 1).to_u32() }
+    // SIG_BLOCK
+    let _ = Posix.sigprocmask(1, mut set, 0)
+}
+
+/// A queue that becomes readable when a signal to stop arrives. Must be made after forking:
+/// children don't inherit it.
 pub fn stop_queue() -> i32 needs { Posix } fails { std.os.Errno } {
     let queue = Posix.kqueue()?
     for number in STOP_SIGNALS {
         let change: Vec<Kevent> = [Kevent { ident: number.to_u64(), filter: -6, flags: 1, fflags: 0, data: 0, udata: 0 }]
         let _ = Posix.kevent(queue, change, 1, 0, 0, 0)?
-        // The queue still reports signals that are otherwise ignored.
-        let _ = Posix.signal(number, 1)
     }
     queue
+}
+
+/// A signal to stop that has arrived, or 0. Also finds those from before the queue was made.
+pub fn stop_signal() -> i32 needs { Posix } {
+    let set: u32 = 0
+    let _ = Posix.sigpending(mut set)
+    for number in STOP_SIGNALS { if set & (1u32 << (number - 1).to_u32()) != 0 { return number } }
+    0
+}
+
+/// The time of day as `HH:MM:SS.mmm`.
+pub fn clock_text() -> str needs { Posix } {
+    let now: Vec<u8> = Vec.filled<u8>(16, 0)
+    let _ = Posix.gettimeofday(mut now, 0)
+    let parts: Vec<u8> = Vec.filled<u8>(64, 0)
+    let _ = Posix.localtime(now, mut parts)
+    let ms = number_at(now, 8) / 1000
+    "${padded(number_at(parts, 8), 2)}:${padded(number_at(parts, 4), 2)}:${padded(number_at(parts, 0), 2)}.${padded(ms, 3)}"
+}
+
+fn number_at(buffer: [u8], at: u64) -> u64 { (proto.u32_at(buffer, at) ?? 0).to_u64() }
+
+fn padded(n: u64, width: u64) -> str {
+    let text = "$n"
+    if text.len() < width { "${"0".repeat(width - text.len())}$text" } else { text }
 }
 
 /// Writing to a closed connection must be an error, not the end of the program.
@@ -291,4 +336,12 @@ pub fn absolute(path: str) -> Option<str> needs { Posix } {
     let folder = std.text.from_utf8_slice(buffer.view_of()[0..end]) ?? ""
     if folder.len() == 0 { return .None }
     .Some(std.path.normalize("$folder/$path"))
+}
+
+/// The last part of the name this program was started with.
+pub fn program_name() -> str needs { std.sys.Env } {
+    let name = if std.os.argv0_bytes() is .Some(b) { b.into_str_lossy() } else { "usbfluxd-blood" }
+    let start = name.len()
+    while start > 0 && name.byte(start - 1) != '/' { start -= 1 }
+    name[start..name.len()].clone()
 }

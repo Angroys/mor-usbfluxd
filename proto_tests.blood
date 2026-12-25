@@ -19,10 +19,10 @@ fn xml_of(d: plist.Dict) -> str {
     b.to_str() ?? "?"
 }
 
-enum Taken { Got(Packet), More, Bad(str) }
+enum Taken { Got(Packet), More, Bad(u32) }
 
 fn take(mut b: std.bytes.Bytes, max: u64) -> Taken {
-    try { match take_packet(mut b, max)? { .Some(p) => .Got(p.clone()), .None => .More } } catch { BadLength { why } => .Bad(why) }
+    try { match take_packet(mut b, max)? { .Some(p) => .Got(p.clone()), .None => .More } } catch { BadLength { length } => .Bad(length) }
 }
 
 fn count_of(b: std.bytes.Bytes) -> u64 { b.len() }
@@ -46,8 +46,8 @@ test "bad lengths are rejected from the header alone" {
     for length in [0u32, 15, 101, std.u32.MAX] {
         let b = encode(1, 8, 0, "")
         b.put_u32_le(0, length)
-        let .Bad(why) = take(mut b, 100) else { assert false; return }
-        assert why == (if length < 16 { "message is too short ($length bytes)" } else { "message is too long ($length bytes)" })
+        let .Bad(claimed) = take(mut b, 100) else { assert false; return }
+        assert claimed == length
     }
     let b = encode(1, 8, 0, Vec.filled<u8>(84, 0))
     assert take(mut b, 100) is .Got(_)
@@ -56,14 +56,15 @@ test "bad lengths are rejected from the header alone" {
 test "malformed plists are rejected" {
     let bad: Vec<str> = [
         "", "\0\0\0", "garbage", "<plist>",
-        "<plist version=\"1.0\"><dict><key>a</key></dict></plist>",
-        "<plist version=\"1.0\"><array/></plist>",
-        "<plist version=\"1.0\"><string>x</string></plist>",
+        "<plist><dict/></plist>\0",
+        "<plist><dict><key/><true/></dict></plist>",
+        "<plist><dict><key>a</key><key>b</key><key>c</key><true/></dict></plist>x",
         "<plist version=\"1.0\"><dict><key>a</key><integer>zz</integer></dict></plist>",
         "<plist><dict><key>a</key><integer></integer></dict></plist>",
         "<plist><dict><key>a</key><integer>18446744073709551616</integer></dict></plist>",
         "<plist><dict><key>a</key><integer>-9223372036854775809</integer></dict></plist>",
-        "<plist><dict><key>a</key><data>?</data></dict></plist>",
+        "<plist><dict><key>a</key><date>2020-13-01T00:00:00Z</date></dict></plist>",
+        "<!DOCTYPE p [<!ENTITY a \"boom\">]><plist><dict><key>k</key><string>x&a;y&lt;</string></dict></plist>",
         "<plist><dict><key>a</key><real>x</real></dict></plist>",
         "<plist><dict><key>a</key><date>today</date></dict></plist>",
         "<plist><dict><key>a</key><thing/></dict></plist>",
@@ -93,15 +94,37 @@ fn nested(n: u64) -> str {
 
 test "nesting is limited" {
     assert plist.parse(nested(30_000)) is .None
-    assert plist.parse(nested(128)) is .None
-    assert plist.parse(nested(127)) is .Some(_)
+    assert plist.parse(nested(512)) is .None
+    assert plist.parse(nested(511)) is .Some(_)
     let dicts = "<dict><key>a</key>".repeat(30_000)
     assert plist.parse(dicts) is .None
 }
 
-test "declared entities are not expanded" {
-    let d = plist.parse("<!DOCTYPE p [<!ENTITY a \"boom\">]><plist><dict><key>k</key><string>x&a;y&lt;</string></dict></plist>") ?? plist.Dict.new()
-    assert (d.get_text("k") ?? "") == "xy<"
+fn reread(value: str) -> str {
+    let d = plist.parse("<dict><key>k</key>$value</dict>") ?? plist.Dict.new()
+    let text = xml_of(d)
+    let start = (text.find("</key>\n\t") ?? 0) + 8
+    if start == 8 { return text }
+    text[start..text.len() - "\n</dict>\n</plist>\n".len()].clone()
+}
+
+test "odd documents are read like libplist does" {
+    for number in ["0x10", "0X10", " 16 ", "+16", "020"] { assert reread("<integer>$number</integer>") == "<integer>16</integer>" }
+    assert reread("<integer>- 5</integer>") == "<integer>-5</integer>"
+    assert reread("<true>x</true>") == "<true/>"
+    assert reread("<key>b</key>") == "<string>b</string>"
+    assert reread("<string>a<!-- x -->b<![CDATA[&]]></string>") == "<string>ab&amp;</string>"
+    assert reread("<date>2020-1-5T1:2:3Z</date>") == "<date>2020-01-05T01:02:03Z</date>"
+    for (text, same) in [("0.1", "0.10000000000000001"), ("1e30", "1e+30"), ("-0", "0.0"), ("1.50", "1.5"), ("-1e-7", "-9.9999999999999995e-08"),
+            ("100", "100"), ("0.0001", "0.0001"), ("1e16", "10000000000000000"), ("123456789012345678", "1.2345678901234568e+17"), ("1e-300", "1e-300")] {
+        assert reread("<real>$text</real>") == "<real>$same</real>"
+    }
+    for (text, same) in [("AQ ID", "AQID"), ("AQIDB", "AQID"), ("AB==CD==", "AAg="), ("?", "")] {
+        let shown = if same == "" { "" } else { "\n\t$same" }
+        assert reread("<data>$text</data>") == "<data>$shown\n\t</data>"
+    }
+    assert xml_of(plist.parse("<dict><key>a</key></dict>") ?? message("x")) == xml_of(plist.Dict.new())
+    assert xml_of(plist.parse("<plist><array><true/></array></plist>") ?? message("x")) == xml_of(plist.Dict.new())
 }
 
 test "every kind of value survives being passed on" {
@@ -122,26 +145,36 @@ test "every kind of value survives being passed on" {
     assert (d.get_text("t") ?? "") == "a & b AB<c>& é"
     assert (d.get_text("e") ?? "?") == ""
     assert (d.get_text("t2") ?? "") == "last wins"
-    assert (d.get_u64("max") ?? 0) == std.u64.MAX
-    assert (d.get_u64("hex") ?? 0) == 0xdeadbeef
+    assert (d.number_or("max", 0) ?? 0) == std.u64.MAX
+    assert (d.number_or("hex", 0) ?? 0) == 0xdeadbeef
     assert d.get("min") is .Some(v) && v is .Negative(_)
     assert d.get("data") is .Some(v) && v is .Data(b) && b.len() == 3 && b[2] == 3
     let once = xml_of(d)
-    assert once.contains("<integer>-9223372036854775808</integer>") && once.contains("<data>AQID</data>") && once.contains("<real>1.5</real>")
+    assert once.contains("<integer>-9223372036854775808</integer>") && once.contains("<data>\n\tAQID\n\t</data>") && once.contains("<real>1.5</real>")
     assert xml_of(plist.parse(once) ?? plist.Dict.new()) == once
 }
 
-test "wrong types and ranges yield none" {
+fn attached_id(d: plist.Dict) -> u32 {
+    match device_event(packet(1, MSG_PLIST, xml_of(d))) {
+        .Some(.Attached { id, .. }) => id ?? 77
+        _ => 88
+    }
+}
+
+test "numbers are cut off and other types count as zero" {
     let d = message("Attached")
     d.text("DeviceID", "1")
-    assert device_event(packet(1, MSG_PLIST, xml_of(d))) is .None
-    d.number("DeviceID", std.u64.MAX)
-    assert d.get_u32("DeviceID") is .None
-    d.number("DeviceID", 65536)
-    assert d.get_u16("DeviceID") is .None && d.get_u32("DeviceID") is .Some(_)
+    assert attached_id(d) == 0
+    d.number("DeviceID", 0x1_0000_0002)
+    assert attached_id(d) == 2
     d.insert("DeviceID", .Negative(-1))
-    assert d.get_u32("DeviceID") is .None
-    assert result_of(packet(1, MSG_PLIST, "junk")) is .None
+    assert attached_id(d) == std.u32.MAX
+    assert attached_id(message("Attached")) == 77 && attached_id(message("Other")) == 88
+    assert result_of(packet(1, MSG_PLIST, "junk")) == 0xbaad
+    assert result_of(packet(1, MSG_PLIST, xml_of(message("Result")))) == 0xbaad
+    d = message("Result")
+    d.text("Number", "0")
+    assert result_of(packet(1, MSG_PLIST, xml_of(d))) == 0xfeed
 }
 
 test "truncated binary payloads yield none" {
@@ -150,7 +183,7 @@ test "truncated binary payloads yield none" {
         for len in 0..DEVICE_RECORD_LEN {
             let p = packet(0, message.to_u32(), Vec.filled<u8>(len, 0xff))
             if device_event(p).is_some() != (p.message == MSG_DEVICE_REMOVE && len >= 4) { wrong += 1 }
-            if result_of(p).is_some() != (p.message == MSG_RESULT && len >= 4) { wrong += 1 }
+            if (result_of(p) != 0xbaad) != (p.message == MSG_RESULT && len >= 4) { wrong += 1 }
             if decode_connect(p.payload).is_some() != (len >= 6) { wrong += 1 }
         }
     }
@@ -164,7 +197,7 @@ test "binary device records round trip" {
     data.copy_from_str(6, "UDID", 0, 4)
     data.put_u32_le(264, 99)
     let .Some(.Attached { id, device }) = decode_device_record(data) else { assert false; return }
-    assert id == 5 && (serial(device) ?? "") == "UDID"
+    assert (id ?? 0) == 5 && (serial(device) ?? "") == "UDID"
     let again = encode_attached(0, 5, device)
     assert again.len() == HEADER_LEN + DEVICE_RECORD_LEN
     assert again.view_range(HEADER_LEN, again.len()).eq(data.view_of())
@@ -184,10 +217,10 @@ test "results and detach messages are encoded for both protocols" {
     for proto in [0u32, 1] {
         let r = encode_result(proto, 9, 3)
         let .Got(p) = take(mut r, 1000) else { assert false; return }
-        assert p.version == proto && p.tag == 9 && (result_of(p) ?? 99) == 3
+        assert p.version == proto && p.tag == 9 && result_of(p) == 3
         let gone = encode_detached(proto, 0x0100_0001)
         let .Got(q) = take(mut gone, 1000) else { assert false; return }
-        assert device_event(q) is .Some(e) && e is .Detached(id) && id == 0x0100_0001
+        assert device_event(q) is .Some(e) && e is .Detached(id) && (id ?? 0) == 0x0100_0001
     }
 }
 
@@ -223,8 +256,9 @@ fn step(x: u64) -> u64 {
 }
 
 test "device ids are mapped and split" {
-    assert (map_id(0, 3) ?? 0) == 3
-    assert (map_id(255, 0xFF_FFFF) ?? 0) == std.u32.MAX
-    assert map_id(2, 0x0100_0001) is .None
+    assert map_id(0, .Some(3)) == 3
+    assert map_id(255, .Some(0xFF_FFFF)) == std.u32.MAX
+    assert map_id(2, .Some(0x0100_0001)) == 0x0200_0001
+    assert map_id(2, .None) == 0
     assert remote_of(0x0200_0003) == 2 && own_id(0x0200_0003) == 3
 }

@@ -2,25 +2,27 @@
 namespace address
 
 fn show(text: str) -> str {
-    try {
-        let a = parse(text)?
-        "${a.host} ${a.port}"
-    } catch { Invalid { why } => "error: $why" }
+    let a = parse(text)
+    "${a.host} ${a.port}"
 }
 
-test "accepts valid addresses" {
+test "addresses are read like the original does" {
     assert show("box") == "box 5000"
     assert show("192.0.2.2:5001") == "192.0.2.2 5001"
-    assert show("[::1]:7") == "::1 7"
-    assert show("[::1]") == "::1 5000"
-    assert show("fe80::1") == "fe80::1 5000"
+    assert show("") == " 5000"
+    assert show("a:") == "a 0"
+    assert show("a:x") == "a 0"
+    assert show("a: 7x") == "a 7"
+    assert show("a:+7:8") == "a 7"
+    assert show("a:70000") == "a 70000"
+    assert show("a:-1") == "a 18446744073709551615"
+    assert show("a:99999999999999999999") == "a 18446744073709551615"
+    assert show("::1") == " 0"
 }
 
-test "rejects invalid addresses" {
-    for bad in ["", ":1", "a:", "a:0", "a:65536", "a:x", "a:1:2", "a:+1", "a:-1", "[::1", "[::1]x", "[]", "a b", "a\u{7f}", "a\u{a0}b"] {
-        if !show(bad).starts_with("error: ") { assert bad == "should have been refused" }
-    }
-    assert show("a".repeat(256)).starts_with("error: ")
+test "hosts that cannot be looked up" {
+    for bad in ["", "a b", "a\u{7f}", "a\n", "a".repeat(256)] { assert !valid_host(bad) }
+    assert valid_host("box.local.") && valid_host("a".repeat(255))
 }
 
 test "text for terminals has no control characters" {

@@ -8,235 +8,248 @@ namespace usbfluxd
 
 const SYSTEM_SOCKET: str = "/var/run/usbmuxd"
 
-const USAGE: str = """
-Usage: usbfluxd-blood [OPTIONS]
-Makes the devices of local and remote usbmuxd instances available on one socket.
-
-  -R, --replace-socket   Move the usbmuxd socket aside and listen in its place,
-                         putting it back on exit. Needs root for the system
-                         socket. Without this, --socket is required.
-      --restore          Put back a socket left behind by a killed instance,
-                         then exit.
-  -s, --socket PATH      Socket to listen on [default with -R or --restore:
-                         /var/run/usbmuxd]
-  -l, --local PATH       Socket of the local usbmuxd [default: /var/run/usbmuxd].
-                         With -R, where to move the original socket
-                         [default: the --socket path with .orig appended]
-  -r, --remote HOST[:PORT]
-                         Connect to a remote usbmuxd [default port: 5000].
-                         Can be repeated.
-  -n, --no-usbmuxd       Run even if the local usbmuxd is not available
-  -m, --no-mdns          Do not look for remotes with mDNS
-  -f, --foreground       Do not run in the background (implies one -v)
-  -v, --verbose          Log more; can be repeated
-  -h, --help             Print this message
-  -V, --version          Print the version
-"""
-
 struct Options {
-    replace: bool = false
-    restore: bool = false
-    socket: str = ""
-    local: str = ""
-    remotes: Vec<address.Address> = []
-    no_usbmuxd: bool = false
-    no_mdns: bool = false
     foreground: bool = false
     verbose: u32 = 0
+    no_usbmuxd: bool = false
+    no_mdns: bool = false
+    /// Only the last one given counts.
+    remote: Option<address.Address> = .None
+    // Not in the original:
+    socket: Option<str> = .None
+    local: Option<str> = .None
+    restore: bool = false
 }
 
 struct Usage { why: str }
 
-enum Parsed { Run(Options), Print(str) }
+enum Parsed { Run(Options), Help, Version }
 
-/// Whether `arg` is several short flags in one, such as `-fvv`.
-fn combined(arg: str) -> bool {
-    if arg.len() < 3 || !arg.starts_with("-") { return false }
-    let flags = "RnmfvhV"
-    for i in 1..arg.len() {
-        let known = false
-        for j in 0..flags.len() { if arg.byte(i) == flags.byte(j) { known = true } }
-        if !known { return false }
-    }
-    true
+fn usage(program: str) -> str {
+    "Usage: $program [OPTIONS]\nRedirects the standard usbmuxd socket to allow connections to local and\nremote usbmuxd instances so remote devices appear connected locally.\n\n  -h, --help\t\tPrint this message.\n  -v, --verbose\t\tBe verbose (use twice or more to increase).\n  -f, --foreground\tDo not daemonize (implies one -v).\n  -r, --remote\t\tConnect to the specified remote usbmuxd, specified as host:port.\n  -n, --no-usbmuxd\tRun even if local usbmuxd is not available.\n  -m, --no-mdns\tDisable automatic detection via mDNS.\n  -V, --version\t\tPrint version information and exit.\n\n"
 }
 
+const LONG_NAMES: [str; 7] = ["help", "foreground", "verbose", "version", "remote", "no-usbmuxd", "no-mdns"]
+const LONG_FLAGS: [str; 7] = ["h", "f", "v", "V", "r", "n", "m"]
+
+/// Applies a flag. True if the program has nothing else to do.
+fn Options.set(mut o: Options, flag: str, value: str) {
+    if flag == "f" { o.foreground = true }
+    else if flag == "v" { o.verbose += 1 }
+    else if flag == "n" { o.no_usbmuxd = true }
+    else if flag == "m" { o.no_mdns = true }
+    else if flag == "r" { o.remote = .Some(address.parse(value)) }
+}
+
+/// Reads options like `getopt_long` does on macOS: long ones can be shortened, and other
+/// arguments are skipped.
 fn parse_args(args: Vec<str>) -> Parsed fails { Usage } {
     let o = Options {}
-    let words: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
-        words.clear()
-        if combined(args[i]) { for c in 1..args[i].len() { words.push("-${std.text.from_scalar(args[i].byte(c).to_u32())}") } }
-        else { words.push(args[i].clone()) }
+        let arg = args[i].clone()
         i += 1
-        for flag in words {
-            let value: str = ""
-            if flag == "-s" || flag == "--socket" || flag == "-l" || flag == "--local" || flag == "-r" || flag == "--remote" {
-                if i >= args.len() { fail Usage { why: "$flag needs a value" } }
+        if arg == "--" { break }
+        if arg == "--restore" {
+            o.restore = true
+            continue
+        }
+        if arg == "--socket" || arg == "--local" {
+            if i >= args.len() || args[i].len() == 0 { fail Usage { why: "option `$arg' requires an argument" } }
+            let value: Option<str> = .Some(args[i].clone())
+            if arg == "--socket" { o.socket = value } else { o.local = value }
+            i += 1
+            continue
+        }
+        if arg.starts_with("--") {
+            let equals = arg.find("=") ?? arg.len()
+            let name = arg[2..equals].clone()
+            let shown = arg[0..equals].clone()
+            let flag: str = ""
+            let matches: u64 = 0
+            for k in 0..LONG_NAMES.len() {
+                if LONG_NAMES[k] == name {
+                    flag = LONG_FLAGS[k].clone()
+                    matches = 1
+                    break
+                }
+                if LONG_NAMES[k].starts_with(name) {
+                    flag = LONG_FLAGS[k].clone()
+                    matches += 1
+                }
+            }
+            if matches == 0 { fail Usage { why: "unrecognized option `$arg'" } }
+            if matches > 1 { fail Usage { why: "option `$shown' is ambiguous" } }
+            let value: str = if equals < arg.len() { arg[equals + 1..arg.len()].clone() } else { "" }
+            if flag != "r" && equals < arg.len() { fail Usage { why: "option `$shown' doesn't allow an argument" } }
+            if flag == "r" && equals == arg.len() {
+                if i >= args.len() { fail Usage { why: "option `$shown' requires an argument" } }
                 value = args[i].clone()
                 i += 1
-                if value.len() == 0 { fail Usage { why: "$flag needs a value" } }
             }
-            if flag == "-R" || flag == "--replace-socket" { o.replace = true }
-            else if flag == "--restore" { o.restore = true }
-            else if flag == "-s" || flag == "--socket" { o.socket = value }
-            else if flag == "-l" || flag == "--local" { o.local = value }
-            else if flag == "-r" || flag == "--remote" {
-                o.remotes.push(address.parse(value) catch { address.Invalid { why } => fail Usage { why } })
-            }
-            else if flag == "-n" || flag == "--no-usbmuxd" { o.no_usbmuxd = true }
-            else if flag == "-m" || flag == "--no-mdns" { o.no_mdns = true }
-            else if flag == "-f" || flag == "--foreground" { o.foreground = true }
-            else if flag == "-v" || flag == "--verbose" { o.verbose += 1 }
-            else if flag == "-h" || flag == "--help" { return .Print(USAGE) }
-            else if flag == "-V" || flag == "--version" { return .Print("usbfluxd-blood ${proto.VERSION}") }
-            else { fail Usage { why: "unknown argument \"$flag\"" } }
+            if flag == "h" { return .Help }
+            if flag == "V" { return .Version }
+            o.set(flag, value)
+            continue
+        }
+        if arg.len() < 2 || !arg.starts_with("-") { continue }
+        let at: u64 = 1
+        while at < arg.len() {
+            let end = at + 1
+            while !arg.is_char_boundary(end) { end += 1 }
+            let flag = arg[at..end].clone()
+            at = end
+            if flag == "h" { return .Help }
+            if flag == "V" { return .Version }
+            let value: str = ""
+            if flag == "r" {
+                // The rest of this argument, or the next one.
+                if at < arg.len() { value = arg[at..arg.len()].clone() } else {
+                    if i >= args.len() { fail Usage { why: "option requires an argument -- r" } }
+                    value = args[i].clone()
+                    i += 1
+                }
+                at = arg.len()
+            } else if flag != "f" && flag != "v" && flag != "n" && flag != "m" { fail Usage { why: "invalid option -- $flag" } }
+            o.set(flag, value)
         }
     }
     .Run(move o)
 }
 
-/// Detaches from the terminal. The original process ends once a byte arrives on the returned pipe,
-/// which says that startup succeeded, or the pipe is closed because it failed.
+/// Detaches from the terminal. The original process ends with the status that arrives on the
+/// returned pipe, or with an error if the pipe is closed without one.
 fn daemonize() -> i32 needs { posix.Posix } fails { std.os.Errno } {
     let ends = posix.Pair { a: -1, b: -1 }
     let _ = posix.Posix.pipe(mut ends)?
     if posix.Posix.fork()? != 0 {
         posix.close(ends.b)
-        let status: Vec<u8> = Vec.filled<u8>(1, 0)
-        let n: i64 = -1
-        while n < 0 {
-            try { n = posix.Posix.read(ends.a, mut status)? } catch { std.os.Errno { code } => { if code != posix.EINTR { n = 0 } } }
+        let status = std.bytes.Bytes.new()
+        let scratch: Vec<u8> = Vec.filled<u8>(4, 0)
+        while status.len() < 4 {
+            let got = posix.read_more(ends.a, mut scratch, mut status) ?? .Some(0)
+            if got is .Some(n) { if n == 0 { break } }
         }
-        posix.Posix.exit_now(if n == 1 { 0 } else { 1 })
+        let code: i32 = 1
+        if proto.u32_at(status, 0) is .Some(sent) {
+            code = sent.to_i32()
+            if code != 0 { posix.write_all(2, "usbmuxd: ERROR: Child process exited with error $code, check syslog for messages.\n") ?? () }
+        } else { posix.write_all(2, "usbmuxd: ERROR: Failed to get init status from child, check syslog for messages.\n") ?? () }
+        posix.Posix.exit_now(code)
     }
     posix.close(ends.a)
     let _ = posix.Posix.setsid()?
     if posix.Posix.fork()? != 0 { posix.Posix.exit_now(0) }
+    posix.chdir("/")?
+    let null = posix.open("/dev/null", 2, 0)?
+    for fd in 0i32..2 { let _ = posix.Posix.dup2(null, fd)? }
+    if null > 2 { posix.close(null) }
     ends.b
 }
 
-/// Tells the original process that startup succeeded and drops the terminal.
-fn finish_daemonizing(started: i32) needs { posix.Posix } fails { std.os.Errno } {
-    posix.chdir("/")?
-    let null = posix.open("/dev/null", 2, 0)?
-    posix.write_all(started, b"\x01")?
-    posix.close(started)
-    for fd in 0..3 { let _ = posix.Posix.dup2(null, fd.to_i32())? }
-    if null > 2 { posix.close(null) }
+/// Tells the original process how startup went.
+fn notify_parent(pipe: i32, status: u32) needs { posix.Posix } {
+    let message = std.bytes.Bytes.new()
+    message.push_u32_le(status)
+    posix.write_all(pipe, message) ?? ()
+    posix.close(pipe)
+    // Standard output already is /dev/null.
+    let _ = posix.Posix.dup2(1, 2) ?? 0
 }
 
-fn absolute(path: str) -> str needs { posix.Posix } fails { claim.Failure } {
-    let .Some(full) = posix.absolute(path) else { fail claim.Failure { why: "invalid path $path" } }
-    full
-}
+fn full_path(path: str) -> str needs { posix.Posix } { posix.absolute(path) ?? path.clone() }
 
-fn run(o: Options, mut l: log.Log) needs { server.System, std.sys.Stdio } fails { claim.Failure } {
-    let system = o.replace || o.restore
-    let socket = if o.socket.len() > 0 { absolute(o.socket)? }
-        else if system { SYSTEM_SOCKET }
-        else { fail claim.Failure { why: "give --socket PATH, or --replace-socket to use the system's" } }
-    let local = if o.local.len() > 0 { absolute(o.local)? }
-        else if system { "$socket.orig" }
-        else { SYSTEM_SOCKET }
-    if socket == local { fail claim.Failure { why: "--socket and --local must be different" } }
-
+/// Returns the exit status. As in the original, most reasons not to start give 0.
+fn run(o: Options) -> u8 needs { server.System } {
+    if o.socket.is_none() && posix.Posix.geteuid() != 0 {
+        posix.write_all(2, "FATAL: usbfluxd needs root privileges. Exiting.\n") ?? ()
+        return 0
+    }
+    let l = log.Log { level: 1 + o.verbose + (if o.foreground { log.NOTICE } else { log.WARNING }) }
+    let socket = full_path(o.socket ?? SYSTEM_SOCKET)
+    let moved = "$socket.orig"
     if o.restore {
-        let text = if claim.restore(socket, local)? { "restored" } else { "nothing to restore" }
-        std.sys.Stdio.write_out("$socket: $text\n") ?? ()
-        return
+        return try {
+            claim.restore(socket, moved, log.Log { level: log.INFO })?
+            0
+        } catch { claim.Stopped {} => 1 }
     }
-
-    let started: i32 = -1
-    if !o.foreground {
-        started = try { daemonize()? } catch {
-            std.os.Errno { code } => fail claim.Failure { why: "cannot run in the background: ${posix.error_text(code)}" }
-        }
-        l.open_syslog()
-    }
+    if !o.foreground { l.open_syslog() }
+    l.write(log.NOTICE, "usbfluxd v${proto.VERSION} starting up")
+    // From here on signals only end the main loop, so the socket is always put back.
+    posix.hold_signals()
     posix.ignore_broken_pipes()
-    posix.raise_descriptor_limit()
-    // From here on signals end the main loop, so the socket is always restored.
-    let stop = try { posix.stop_queue()? } catch {
-        std.os.Errno { code } => fail claim.Failure { why: "cannot handle signals: ${posix.error_text(code)}" }
-    }
-    if !o.replace && !o.no_usbmuxd {
-        try { posix.close(posix.connect_unix(local)?) } catch {
-            std.os.Errno { code } => fail claim.Failure { why: "no usbmuxd is available at $local: ${posix.error_text(code)}" }
+    let c = try {
+        if o.local is .Some(local) { claim.beside(socket, full_path(local), o.no_usbmuxd, l)? }
+        else { claim.take_over(socket, moved, o.no_usbmuxd, l)? }
+    } catch { claim.Stopped {} => return 0 }
+    // Nothing between here and `release` may return early.
+    let pipe: i32 = -1
+    let status: u32 = 0
+    if !o.foreground && posix.Posix.getppid() != 1 {
+        try { pipe = daemonize()? } catch {
+            std.os.Errno { .. } => {
+                posix.write_all(2, "usbmuxd: FATAL: Could not daemonize!\n") ?? ()
+                l.write(log.FATAL, "Could not daemonize!")
+                status = 1
+            }
         }
     }
-    let c = if o.replace { claim.replace(socket, local, o.no_usbmuxd, l)? } else { claim.listen(socket, l)? }
-    // Nothing between here and `release` may return early.
-    let failure = serve(o, c, if o.replace { c.moved } else { local }, started, stop, mut l)
+    if status == 0 { status = serve(o, mut c, mut pipe, l) }
     c.release()
-    if failure.len() > 0 { fail claim.Failure { why: failure } }
+    if pipe >= 0 { notify_parent(pipe, status) }
+    status.to_u8()
 }
 
-/// Runs the server until a signal arrives. Returns what went wrong, or nothing.
-fn serve(o: Options, c: claim.Claim, local: str, started: i32, stop: i32, mut l: log.Log) -> str needs { server.System } {
-    let s = server.Server.new(c.listener, local, l)
-    for r in o.remotes {
-        try { let _ = s.add_remote("", r.host, r.port, 0, 0)? } catch {
-            server.Refused { .. } => l.write(log.ERROR, "cannot add remote ${r.host}:${r.port}")
+/// Runs the server until a signal arrives. Closes `pipe` once startup has succeeded.
+fn serve(o: Options, mut c: claim.Claim, mut pipe: i32, l: log.Log) -> u32 needs { server.System } {
+    posix.raise_descriptor_limit()
+    let stop = try { posix.stop_queue()? } catch {
+        std.os.Errno { code } => {
+            l.write(log.FATAL, "kqueue() failed: ${posix.error_text(code)}")
+            return 1
         }
     }
-    if o.no_mdns { l.write(log.INFO, "mDNS discovery is disabled") } else { s.start_browsing() }
-    if started >= 0 {
-        try { finish_daemonizing(started)? } catch {
-            std.os.Errno { code } => return "cannot detach: ${posix.error_text(code)}"
-        }
-        l.stderr = false
-        s.set_log(l)
+    let listener = try { c.listen()? } catch { claim.Stopped {} => return 1 }
+    let s = server.Server.new(listener, c.local, !o.no_mdns, l)
+    l.write(log.NOTICE, "Initialization complete")
+    if o.remote is .Some(r) { s.add_option(r.host, r.port.to_u16()) }
+    if pipe >= 0 {
+        notify_parent(pipe, 0)
+        pipe = -1
     }
-    l.write(log.NOTICE, "listening on ${c.path()}")
-    let failure: str = ""
-    try { s.run(stop)? } catch { std.os.Errno { code } => { failure = "poll failed: ${posix.error_text(code)}" } }
-    l.write(log.NOTICE, "shutting down")
-    failure
+    let status: u32 = 0
+    try {
+        if posix.stop_signal() == 0 { s.run(stop)? }
+        l.write(log.NOTICE, "Caught signal ${posix.stop_signal()}, exiting")
+        l.write(log.INFO, "Event processing interrupted")
+    } catch {
+        std.os.Errno { code } => {
+            l.write(log.FATAL, "poll() failed: ${posix.error_text(code)}")
+            l.write(log.FATAL, "main_loop failed")
+            status = 1
+        }
+    }
+    l.write(log.NOTICE, "usbfluxd shutting down")
+    s.shut_down()
+    l.write(log.NOTICE, "Shutdown complete")
+    status
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, posix.Posix, dns.Sd, dns.Memory } {
+        let program = posix.program_name()
         let parsed = try { parse_args(std.os.args())? } catch {
             Usage { why } => {
-                std.sys.Stdio.eprintln("usbfluxd-blood: ${address.clean(why)}\n\n$USAGE")
+                posix.write_all(2, "$program: $why\n${usage(program)}") ?? ()
                 return 2
             }
         }
         match parsed {
-            .Print(text) => {
-                std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
-                0
-            }
-            .Run(o) => {
-                let l = log.Log { level: o.verbose + (if o.foreground { log.INFO } else { log.NOTICE }) }
-                try {
-                    run(o, mut l)?
-                    0
-                } catch {
-                    claim.Failure { why } => {
-                        l.write(log.FATAL, why)
-                        1
-                    }
-                }
-            }
+            .Help => posix.write_all(1, usage(program)) ?? ()
+            .Version => posix.write_all(1, "usbfluxd ${proto.VERSION}\n") ?? ()
+            .Run(o) => return run(o)
         }
+        0
     }
-}
-
-test "options" {
-    let .Run(o) = parse_args(["-fvv", "-Rn", "--socket", "/a", "-l", "b", "-r", "box", "--remote", "[::1]:7", "-m"])? else { assert false; return }
-    assert o.foreground && o.replace && o.no_usbmuxd && o.no_mdns && !o.restore
-    assert o.verbose == 2 && o.socket == "/a" && o.local == "b"
-    assert o.remotes.len() == 2 && o.remotes[1].host == "::1" && o.remotes[1].port == 7
-    assert parse_args(["-V"])? is .Print(t) && t == "usbfluxd-blood 0.1.0"
-    assert parse_args(["-fh"])? is .Print(_)
-}
-
-test "wrong options are refused" {
-    for bad in ["--nope", "-s", "-fx", "x", "-", "-r"] {
-        assert (try { let _ = parse_args([bad.clone()])?; false } catch { Usage { .. } => true })
-    }
-    assert (try { let _ = parse_args(["-r", "box:0"])?; false } catch { Usage { .. } => true })
 }

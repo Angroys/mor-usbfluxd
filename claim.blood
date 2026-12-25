@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 //
-// Startup and shutdown rules derived from usbfluxd's main.c:
+// Derived from usbfluxd's main.c and socket.c:
 // Copyright (C) 2009 Hector Martin, Nikias Bassen, Paul Sladen
 // Copyright (C) 2013-2014 Martin Szulecki
+// Copyright (C) 2018 Nikias Bassen
 /// Ownership of the listening socket, including moving the original usbmuxd socket out of the way
 /// and putting it back.
 namespace claim
 
-pub struct Failure { pub why: str }
+/// The reason has been logged.
+@derive(Copy)
+pub struct Stopped {}
 
 @derive(Copy, Eq)
-enum State {
-    Missing
-    /// A socket nobody is listening on.
-    Stale
-    Live
-}
+enum Answer { Live, Dead, NotSocket }
 
 /// Identifies a file, so that a socket someone else put in our place is never touched.
 @derive(Copy, Eq)
@@ -23,21 +21,17 @@ struct Identity { device: u32, inode: u64 }
 
 const S_IFMT: u16 = 0xf000
 const S_IFSOCK: u16 = 0xc000
-const O_WRONLY: i32 = 1
-const O_NOFOLLOW: i32 = 0x100
-const O_CREAT: i32 = 0x200
-const O_CLOEXEC: i32 = 0x100_0000
-const LOCK_EX_NB: i32 = 6
 
 /// The listening socket's place in the file system. Whoever gets one must call `release`.
 pub struct Claim {
-    socket: str
-    /// Where the original socket was moved, or empty.
-    pub moved: str
+    pub socket: str
+    /// Where the local usbmuxd is.
+    pub local: str
+    /// Whether the original socket is at `local` and has to be put back.
+    renamed: bool
+    /// Whether the original usbmuxd was never at `socket`.
+    separate: bool
     bound: Option<Identity>
-    /// Held until the process ends.
-    lock: i32
-    pub listener: i32
     log: log.Log
 }
 
@@ -59,149 +53,161 @@ fn identity(path: str) -> Option<Identity> needs { posix.Posix } {
     try { .Some(look(path)?.identity) } catch { std.os.Errno { .. } => .None }
 }
 
-fn inspect(path: str) -> State needs { posix.Posix } fails { Failure } {
+/// Finds out whether a usbmuxd is listening at `path`.
+fn ask(path: str, l: log.Log) -> Answer needs { posix.Posix } {
     let found = try { look(path)? } catch {
         std.os.Errno { code } => {
-            if code == posix.ENOENT { return .Missing }
-            fail Failure { why: "cannot inspect $path: ${posix.error_text(code)}" }
+            l.write(log.ERROR, "socket_connect_unix: stat '$path': ${posix.error_text(code)}")
+            return .Dead
         }
     }
-    if found.mode & S_IFMT != S_IFSOCK { fail Failure { why: "$path exists but is not a socket; refusing to touch it" } }
+    if found.mode & S_IFMT != S_IFSOCK {
+        l.write(log.ERROR, "socket_connect_unix: File '$path' is not a socket!")
+        return .NotSocket
+    }
+    let last: i32 = 0
     // macOS also refuses connections while a live listener's backlog is full, so a socket only
-    // counts as stale after several refusals.
+    // counts as unused after several refusals.
     for attempt in 0..6 {
         try {
             posix.close(posix.connect_unix(path)?)
             return .Live
-        } catch {
-            std.os.Errno { code } => {
-                if code == posix.ENOENT { return .Missing }
-                // Permission problems and the like say nothing about staleness.
-                if code != posix.ECONNREFUSED { fail Failure { why: "cannot connect to $path: ${posix.error_text(code)}" } }
-            }
-        }
+        } catch { std.os.Errno { code } => { last = code } }
+        if last != posix.ECONNREFUSED { break }
         if attempt < 5 { let _ = posix.Posix.usleep(50_000) }
     }
-    .Stale
+    l.write(log.DEBUG, "socket_connect_unix: connect: ${posix.error_text(last)}")
+    .Dead
 }
 
-fn rename(from: str, to: str) needs { posix.Posix } fails { Failure } {
-    try { posix.rename(from, to)? } catch {
-        std.os.Errno { code } => fail Failure { why: "cannot rename $from to $to: ${posix.error_text(code)}" }
+/// Like `ask`, but stops the program rather than let it delete a file that is not a socket.
+fn is_live(path: str, l: log.Log) -> bool needs { posix.Posix } fails { Stopped } {
+    let answer = ask(path, l)
+    if answer == .NotSocket {
+        l.write(log.FATAL, "File '$path' is not a socket. Refusing to replace it. Exiting.")
+        fail Stopped {}
     }
+    answer == .Live
 }
 
-fn take_lock(moved: str) -> i32 needs { posix.Posix } fails { Failure } {
-    let path = "$moved.lock"
-    let fd = try { posix.open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)? } catch {
-        std.os.Errno { code } => fail Failure { why: "cannot open $path: ${posix.error_text(code)}" }
+fn is_busy(socket: str, l: log.Log) needs { posix.Posix } {
+    l.write(log.FATAL, "Socket file '$socket' is already present and seems to be in use. This might be due to another usbfluxd instance running or the original usbmuxd was restarted. Refusing to continue.")
+}
+
+/// Checks that the usbmuxd at `path` is running, unless that is not needed. False if it is not.
+fn find_usbmuxd(path: str, optional: bool, l: log.Log) -> bool needs { posix.Posix } fails { Stopped } {
+    let present = posix.usable(path)
+    if present && is_live(path, l)? { return true }
+    let what = if present { "is present but unused. Original usbmuxd is not running." } else { "is not present. Original usbmuxd is not running or absent." }
+    if optional {
+        l.write(log.NOTICE, "Socket file '$path' $what Continuing anyway.")
+        return false
     }
-    try { let _ = posix.Posix.flock(fd, LOCK_EX_NB)? } catch {
-        std.os.Errno { .. } => {
-            posix.close(fd)
-            fail Failure { why: "another usbfluxd-blood is already managing this socket" }
+    l.write(log.FATAL, "Socket file '$path' $what Exiting.")
+    fail Stopped {}
+}
+
+/// Moves the usbmuxd socket at `socket` to `moved`, or finds it there if an earlier instance was
+/// killed. `optional` says that there need not be one.
+pub fn take_over(socket: str, moved: str, optional: bool, l: log.Log) -> Claim needs { posix.Posix } fails { Stopped } {
+    let c = Claim { socket: socket.clone(), local: moved.clone(), renamed: false, separate: false, bound: .None, log: l }
+    let move_it = true
+    if posix.usable(moved) {
+        if is_live(moved, l)? {
+            l.write(log.INFO, "Renamed socket file '$moved' already present and usable.")
+            c.renamed = true
+        } else {
+            l.write(log.INFO, "Renamed socket file '$moved' already present but unused. Deleting.")
+            posix.unlink(moved) ?? ()
         }
-    }
-    fd
-}
-
-/// Listens on `socket`, which must not be in use.
-pub fn listen(socket: str, l: log.Log) -> Claim needs { posix.Posix } fails { Failure } {
-    if inspect(socket)? == .Live {
-        fail Failure { why: "$socket is in use; choose another --socket, or use --replace-socket to take it over" }
-    }
-    let c = Claim { socket: socket.clone(), moved: "", bound: .None, lock: -1, listener: -1, log: l }
-    c.bind()?
-    c
-}
-
-/// Renames the live socket at `socket` to `moved` and listens in its place. Picks up a socket left
-/// at `moved` by an instance that was killed.
-pub fn replace(socket: str, moved: str, allow_missing: bool, l: log.Log) -> Claim needs { posix.Posix } fails { Failure } {
-    let lock = take_lock(moved)?
-    let c = Claim { socket: socket.clone(), moved: "", bound: .None, lock, listener: -1, log: l }
-    let old = inspect(moved)?
-    let current = inspect(socket)?
-    if old == .Live && current == .Live {
-        fail Failure { why: "both $socket and $moved are in use: another usbfluxd is running, or usbmuxd was restarted" }
-    }
-    if old == .Live {
-        l.write(log.NOTICE, "using the original socket left at $moved")
-        c.moved = moved.clone()
-    } else if current == .Live {
-        // Replaces a stale socket at `moved`, if any.
-        rename(socket, moved)?
-        c.moved = moved.clone()
-        l.write(log.INFO, "moved $socket to $moved")
-    } else if allow_missing {
-        l.write(log.NOTICE, "no usbmuxd at $socket; continuing without it")
-    } else { fail Failure { why: "no usbmuxd is listening on $socket" } }
-    try {
-        c.bind()?
-        // The system socket is open to every user, so its replacement must be.
-        posix.chmod(socket, 0o666)?
-    } catch {
-        Failure { why } => {
-            c.release()
-            fail Failure { why }
-        }
+        if posix.usable(socket) {
+            if is_live(socket, l)? {
+                is_busy(socket, l)
+                fail Stopped {}
+            }
+        } else { move_it = !optional }
+    } else { move_it = find_usbmuxd(socket, optional, l)? }
+    if c.renamed || !move_it { return c }
+    try { posix.rename(socket, moved)? } catch {
         std.os.Errno { code } => {
-            c.release()
-            fail Failure { why: "cannot set permissions of $socket: ${posix.error_text(code)}" }
+            l.write(log.FATAL, "FATAL: Could not rename usbmuxd socket file: ${posix.error_text(code)}. Exiting.")
+            fail Stopped {}
         }
     }
+    l.write(log.INFO, "Original usbmuxd socket file renamed: $socket -> $moved")
+    c.renamed = true
     c
 }
 
-/// Callers have established that anything at the socket's path is a stale socket.
-fn Claim.bind(mut c: Claim) needs { posix.Posix } fails { Failure } {
+/// Uses the usbmuxd at `local` where it is and prepares to listen at `socket`.
+pub fn beside(socket: str, local: str, optional: bool, l: log.Log) -> Claim needs { posix.Posix } fails { Stopped } {
+    let _ = find_usbmuxd(local, optional, l)?
+    if identity(socket).is_some() {
+        if is_live(socket, l)? {
+            is_busy(socket, l)
+            fail Stopped {}
+        }
+    }
+    Claim { socket: socket.clone(), local: local.clone(), renamed: false, separate: true, bound: .None, log: l }
+}
+
+/// Listens at the socket's path. Anything there is known to be an unused socket.
+pub fn Claim.listen(mut c: Claim) -> i32 needs { posix.Posix } fails { Stopped } {
     let socket = c.socket.clone()
+    c.log.write(log.INFO, "Creating socket")
     try { posix.unlink(socket)? } catch {
         std.os.Errno { code } => {
-            if code != posix.ENOENT { fail Failure { why: "cannot remove stale $socket: ${posix.error_text(code)}" } }
-        }
-    }
-    c.listener = try { posix.listen_unix(socket)? } catch {
-        std.os.Errno { code } => fail Failure { why: "cannot listen on $socket: ${posix.error_text(code)}" }
-    }
-    c.bound = identity(socket)
-}
-
-/// Removes our socket and restores the original one.
-pub fn Claim.release(c: Claim) needs { posix.Posix } {
-    try { c.put_back()? } catch {
-        Failure { why } => c.log.write(log.FATAL, "could not restore the original socket: $why")
-    }
-}
-
-fn Claim.put_back(c: Claim) needs { posix.Posix } fails { Failure } {
-    let now = identity(c.socket)
-    let ours = now.is_some() && now == c.bound
-    if c.moved.len() == 0 {
-        if ours {
-            try { posix.unlink(c.socket)? } catch {
-                std.os.Errno { code } => fail Failure { why: posix.error_text(code) }
+            if code != posix.ENOENT {
+                c.log.write(log.FATAL, "unlink($socket) failed: ${posix.error_text(code)}")
+                fail Stopped {}
             }
         }
+    }
+    let listener = try { posix.listen_unix(socket)? } catch {
+        std.os.Errno { code } => {
+            c.log.write(log.FATAL, "bind() failed: ${posix.error_text(code)}")
+            fail Stopped {}
+        }
+    }
+    c.bound = identity(socket)
+    // The system socket is open to every user, so its replacement must be.
+    posix.chmod(socket, 0o666) ?? ()
+    listener
+}
+
+/// Puts the original socket back.
+pub fn Claim.release(c: Claim) needs { posix.Posix } {
+    let now = identity(c.socket)
+    let ours = now.is_some() && now == c.bound
+    if c.separate {
+        if ours { posix.unlink(c.socket) ?? () }
         return
     }
-    if !ours {
-        let free = try { inspect(c.socket)? != .Live } catch { Failure { .. } => false }
-        if !free { fail Failure { why: "${c.socket} now belongs to another program; left the original at ${c.moved}" } }
+    if !c.renamed { return }
+    if now.is_some() && !ours && ask(c.socket, c.log) != .Dead {
+        c.log.write(log.FATAL, "Socket file '${c.socket}' now belongs to another program. The original usbmuxd socket is still at '${c.local}'.")
+        return
     }
     // Replaces our socket in one step.
-    rename(c.moved, c.socket)?
-    c.log.write(log.INFO, "restored ${c.socket}")
+    try {
+        posix.rename(c.local, c.socket)?
+        c.log.write(log.INFO, "Original usbmuxd socket file restored: ${c.local} -> ${c.socket}")
+    } catch {
+        std.os.Errno { code } => c.log.write(log.FATAL, "FATAL: Could not rename usbmuxd socket file ${c.local} -> ${c.socket}: ${posix.error_text(code)}. You have to fix this manually.")
+    }
 }
 
-/// Puts back a socket left at `moved` by an instance that was killed. Returns false if there was
-/// nothing to do.
-pub fn restore(socket: str, moved: str) -> bool needs { posix.Posix } fails { Failure } {
-    let _ = take_lock(moved)?
-    if inspect(moved)? != .Live { return false }
-    if inspect(socket)? == .Live { fail Failure { why: "both $socket and $moved are in use; not changing anything" } }
-    rename(moved, socket)?
-    true
+/// Puts back a socket left at `moved` by an instance that was killed.
+pub fn restore(socket: str, moved: str, l: log.Log) needs { posix.Posix } fails { Stopped } {
+    if identity(moved).is_none() || !is_live(moved, l)? {
+        l.write(log.NOTICE, "There is no usbmuxd socket to restore at '$moved'.")
+        return
+    }
+    if identity(socket).is_some() {
+        if is_live(socket, l)? {
+            is_busy(socket, l)
+            fail Stopped {}
+        }
+    }
+    Claim { socket: socket.clone(), local: moved.clone(), renamed: true, separate: false, bound: .None, log: l }.release()
 }
-
-pub fn Claim.path(c: Claim) -> str { c.socket.clone() }

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+namespace usbfluxd
+
+fn wrong(args: Vec<str>) -> str {
+    try {
+        let _ = parse_args(args)?
+        "accepted"
+    } catch { Usage { why } => why }
+}
+
+test "options" {
+    let .Run(o) = parse_args(["-fvv", "x", "-nr", "a:1", "--no-m", "-", "--remote=box:7", "--", "-V"])? else { assert false; return }
+    assert o.foreground && o.no_usbmuxd && o.no_mdns && !o.restore && o.verbose == 2
+    assert o.socket.is_none() && o.local.is_none()
+    assert o.remote is .Some(r) && r.host == "box" && r.port == 7
+    let .Run(p) = parse_args(["-rbox", "--socket", "/a", "--local", "b", "--restore"])? else { assert false; return }
+    assert p.remote is .Some(r) && r.host == "box" && r.port == 5000
+    assert (p.socket ?? "") == "/a" && (p.local ?? "") == "b" && p.restore
+    assert parse_args(["-fV"])? is .Version
+    assert parse_args(["--vers"])? is .Version
+    assert parse_args(["y", "-h"])? is .Help
+}
+
+test "wrong options give the messages of getopt_long" {
+    assert wrong(["--nope"]) == "unrecognized option `--nope'"
+    assert wrong(["--sock", "x"]) == "unrecognized option `--sock'"
+    assert wrong(["-fx"]) == "invalid option -- x"
+    assert wrong(["-fé"]) == "invalid option -- é"
+    assert wrong(["-r"]) == "option requires an argument -- r"
+    assert wrong(["--re"]) == "option `--re' requires an argument"
+    assert wrong(["--no"]) == "option `--no' is ambiguous"
+    assert wrong(["--help=3"]) == "option `--help' doesn't allow an argument"
+}
