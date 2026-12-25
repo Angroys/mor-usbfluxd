@@ -25,7 +25,7 @@ pub struct Log {
 pub fn Log.on(l: Log, level: u32) -> bool { level <= l.level }
 
 pub fn Log.open_syslog(mut l: Log) needs { posix.Posix } {
-    posix.Posix.openlog(c"mor-usbfluxd", LOG_PID, LOG_DAEMON)
+    posix.Posix.openlog(c"usbfluxd-blood", LOG_PID, LOG_DAEMON)
     l.syslog = true
 }
 

@@ -1,4 +1,4 @@
-# mor-usbfluxd
+# usbfluxd-blood
 
 Makes the iOS devices of local and remote `usbmuxd` instances available on one
 socket, so remote devices appear to be connected locally. A port of
@@ -13,27 +13,27 @@ prefer the original for anything you depend on.
 Written for Blood 0.0.23. No other language or library is needed.
 
 ```sh
-blood build usbfluxd.main -o mor-usbfluxd
-blood build usbfluxctl.main -o mor-usbfluxctl
+blood build usbfluxd.main -o usbfluxd-blood
+blood build usbfluxctl.main -o usbfluxctl-blood
 ```
 
 ## Use
 
 ```sh
 # Without root: a separate socket, and clients pointed to it
-mor-usbfluxd -f --socket /tmp/mux --remote 192.0.2.10
+usbfluxd-blood -f --socket /tmp/mux --remote 192.0.2.10
 USBMUXD_SOCKET_ADDRESS=UNIX:/tmp/mux idevice_id -l
 
 # In place of the system's socket, which is put back on exit
-sudo mor-usbfluxd -f --replace-socket --remote 192.0.2.10:5000
+sudo usbfluxd-blood -f --replace-socket --remote 192.0.2.10:5000
 
-mor-usbfluxctl [--socket PATH] add HOST[:PORT] | del HOST[:PORT]
-mor-usbfluxctl [--socket PATH] list [xml] | devices [xml] | listeners
+usbfluxctl-blood [--socket PATH] add HOST[:PORT] | del HOST[:PORT]
+usbfluxctl-blood [--socket PATH] list [xml] | devices [xml] | listeners
 ```
 
 `--replace-socket` renames `/var/run/usbmuxd` to `/var/run/usbmuxd.orig`. If the
 daemon was killed or crashed, start it again or run
-`sudo mor-usbfluxd --restore`. `mor-usbfluxd --help` lists all options.
+`sudo usbfluxd-blood --restore`. `usbfluxd-blood --help` lists all options.
 
 The remote has to expose its usbmuxd socket, for example with
 `socat tcp-listen:5000,fork unix-connect:/var/run/usbmuxd`. Remotes that
@@ -48,7 +48,7 @@ daemon connect to any host that announces the service.
 Two runs each on an Apple M4, against the same mock devices. The original was
 built with its socket paths redirected and its root check removed for the test.
 
-| | usbfluxd | mor-usbfluxd |
+| | usbfluxd | usbfluxd-blood |
 |---|---|---|
 | Memory when idle | 6.0 MB | 2.2 MB |
 | Processor time, 4,000 device lists | 0.12 to 0.16 s | 0.08 to 0.09 s |
@@ -67,7 +67,7 @@ Transfer speed is about the same.
 
 ```sh
 blood check && blood lint && blood test
-python3 tests/daemon.py ./mor-usbfluxd ./mor-usbfluxctl [--dns]
+python3 tests/daemon.py ./usbfluxd-blood ./usbfluxctl-blood [--dns]
 ```
 
 `tests/daemon.py` runs the built programs against mock servers on temporary

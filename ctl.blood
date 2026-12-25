@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
-/// Port of usbfluxctl: manages the instances of a running mor-usbfluxd.
+/// Port of usbfluxctl: manages the instances of a running usbfluxd-blood.
 namespace usbfluxctl
 
 const SYSTEM_SOCKET: str = "/var/run/usbmuxd"
 
 const USAGE: str = """
-usage: mor-usbfluxctl [--socket PATH] COMMAND
+usage: usbfluxctl-blood [--socket PATH] COMMAND
   add HOSTADDR[:PORT]   connect to a remote usbmuxd
   del HOSTADDR[:PORT]   disconnect from a remote usbmuxd
   list [xml]            show instances and their devices
@@ -109,7 +109,7 @@ fn change(socket: str, kind: str, target: str) -> u32 needs { posix.Posix } fail
 }
 
 fn reason(adding: bool, code: u32) -> str {
-    if code == 1 { "Make sure that mor-usbfluxd is running." }
+    if code == 1 { "Make sure that usbfluxd-blood is running." }
     else if adding && code == 2 { "Remote is already present." }
     else if (adding && code == 3) || (!adding && code == 2) { "Make sure the remote address and/or port is correct." }
     else { "Error code $code" }
@@ -131,7 +131,7 @@ fn run(socket: str, args: Vec<str>) -> u8 needs { posix.Posix } fails { Failed }
     }
     if command == "list" && (args.len() == 1 || xml) {
         let reply = query(socket, proto.message("Instances"))?
-        let .Some(text) = list_text(reply) else { fail Failed { why: "Failed to get list of instances. Make sure that mor-usbfluxd is running." } }
+        let .Some(text) = list_text(reply) else { fail Failed { why: "Failed to get list of instances. Make sure that usbfluxd-blood is running." } }
         print(if xml { xml_text(reply) } else { text })?
         return 0
     }
