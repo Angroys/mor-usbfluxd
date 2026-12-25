@@ -99,7 +99,7 @@ fn take_lock(moved: str) -> i32 needs { posix.Posix } fails { Failure } {
     try { let _ = posix.Posix.flock(fd, LOCK_EX_NB)? } catch {
         std.os.Errno { .. } => {
             posix.close(fd)
-            fail Failure { why: "another mor-usbfluxd is already managing this socket" }
+            fail Failure { why: "another usbfluxd-blood is already managing this socket" }
         }
     }
     fd

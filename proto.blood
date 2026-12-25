@@ -112,8 +112,8 @@ pub fn message(kind: str) -> plist.Dict {
 pub fn request(kind: str) -> plist.Dict {
     let dict = message(kind)
     dict.text("BundleID", "io.github.mor.usbfluxd")
-    dict.text("ClientVersionString", "mor-usbfluxd $VERSION")
-    dict.text("ProgName", "mor-usbfluxd")
+    dict.text("ClientVersionString", "usbfluxd-blood $VERSION")
+    dict.text("ProgName", "usbfluxd-blood")
     dict.number("kLibUSBMuxVersion", 3)
     dict
 }

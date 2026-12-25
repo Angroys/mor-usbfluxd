@@ -9,7 +9,7 @@ namespace usbfluxd
 const SYSTEM_SOCKET: str = "/var/run/usbmuxd"
 
 const USAGE: str = """
-Usage: mor-usbfluxd [OPTIONS]
+Usage: usbfluxd-blood [OPTIONS]
 Makes the devices of local and remote usbmuxd instances available on one socket.
 
   -R, --replace-socket   Move the usbmuxd socket aside and listen in its place,
@@ -90,7 +90,7 @@ fn parse_args(args: Vec<str>) -> Parsed fails { Usage } {
             else if flag == "-f" || flag == "--foreground" { o.foreground = true }
             else if flag == "-v" || flag == "--verbose" { o.verbose += 1 }
             else if flag == "-h" || flag == "--help" { return .Print(USAGE) }
-            else if flag == "-V" || flag == "--version" { return .Print("mor-usbfluxd ${proto.VERSION}") }
+            else if flag == "-V" || flag == "--version" { return .Print("usbfluxd-blood ${proto.VERSION}") }
             else { fail Usage { why: "unknown argument \"$flag\"" } }
         }
     }
@@ -200,7 +200,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, posix.Posix, dns.Sd, dns.Memory } {
         let parsed = try { parse_args(std.os.args())? } catch {
             Usage { why } => {
-                std.sys.Stdio.eprintln("mor-usbfluxd: ${address.clean(why)}\n\n$USAGE")
+                std.sys.Stdio.eprintln("usbfluxd-blood: ${address.clean(why)}\n\n$USAGE")
                 return 2
             }
         }
@@ -230,7 +230,7 @@ test "options" {
     assert o.foreground && o.replace && o.no_usbmuxd && o.no_mdns && !o.restore
     assert o.verbose == 2 && o.socket == "/a" && o.local == "b"
     assert o.remotes.len() == 2 && o.remotes[1].host == "::1" && o.remotes[1].port == 7
-    assert parse_args(["-V"])? is .Print(t) && t == "mor-usbfluxd 0.1.0"
+    assert parse_args(["-V"])? is .Print(t) && t == "usbfluxd-blood 0.1.0"
     assert parse_args(["-fh"])? is .Print(_)
 }
 

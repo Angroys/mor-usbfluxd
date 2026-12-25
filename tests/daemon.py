@@ -3,7 +3,7 @@
 """Runs the built programs against mock usbmuxd servers on temporary Unix
 sockets and localhost TCP ports. Never touches the system's usbmuxd.
 
-  python3 tests/daemon.py path/to/mor-usbfluxd path/to/mor-usbfluxctl [--dns]
+  python3 tests/daemon.py path/to/usbfluxd-blood path/to/usbfluxctl-blood [--dns]
 
 --dns adds the host name and mDNS tests. They use the system's DNS-SD service,
 which may make macOS ask for permission to use the local network."""
@@ -413,7 +413,7 @@ class Names(Case):
         self.d = self.spawn(self.path("mux"), "-n", "-l", self.path("none"), mdns=True)
         self.wait_devices(self.d, 0)
         # Announced on this machine only.
-        ad = subprocess.Popen(["dns-sd", "-lo", "-R", "mor-usbfluxd test", "_remote-mobdev._tcp", "local", str(mock.port)],
+        ad = subprocess.Popen(["dns-sd", "-lo", "-R", "usbfluxd-blood test", "_remote-mobdev._tcp", "local", str(mock.port)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.wait_devices(self.d, 1)
