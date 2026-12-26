@@ -1,12 +1,11 @@
-# usbfluxd-blood
+# usbfluxd-blood: a usbfluxd alternative in Blood for remote iOS usbmuxd sockets
 
-Makes the iOS devices of local and remote `usbmuxd` instances available on one
-socket, so remote devices appear to be connected locally. A port of
-[usbfluxd](https://github.com/corellium/usbfluxd) to
-[Blood](https://github.com/anomalyco/blood), part of the Mac on Blood project. macOS only.
+usbfluxd-blood is a macOS-only port of Corellium's [usbfluxd](https://github.com/corellium/usbfluxd) to [Blood](https://github.com/anomalyco/blood) that exposes local and remote `usbmuxd` iOS devices on one socket so remote devices appear connected locally. It is part of the Mac on Blood project and builds both `usbfluxd-blood` and `usbfluxctl-blood` with no other language or library needed. It has not yet been tried with a real iPhone or iPad, and Blood is pre-alpha software, so prefer the original for anything you depend on.
 
 **Not yet tried with a real iPhone or iPad.** Blood is pre-alpha software, so
 prefer the original for anything you depend on.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -84,3 +83,17 @@ is based on usbmuxd: Copyright (C) 2009 Hector Martin, Nikias Bassen, Paul
 Sladen; 2013-2014 Martin Szulecki; 2018 Nikias Bassen.
 
 GPL-2.0-only OR GPL-3.0-only, see `LICENSE-GPL-2.0` and `LICENSE-GPL-3.0`.
+
+## Questions
+
+### Can usbfluxd-blood replace usbfluxd right now?
+
+No, prefer the original usbfluxd for anything you depend on, because Blood is pre-alpha and this port has not been tested with real iPhones or iPads, the real /var/run/usbmuxd socket, root privileges, a second physical machine, IPv6, or long-term use. Taking over the system socket also requires --replace-socket, and if a bug causes an abort, Blood runs no cleanup code so you must restart it or run --restore. It is an independent port under GPL-2.0-only or GPL-3.0-only and is not affiliated with Corellium.
+
+### How does usbfluxd-blood perform compared to usbfluxd?
+
+In tests measured by this project over two runs on an Apple M4 against mock devices, usbfluxd-blood used 2.2 MB of idle memory versus 6.0 MB for usbfluxd. Processor time was 0.08 to 0.09 s versus 0.12 to 0.16 s for 4,000 device lists and 0.31 to 0.41 s versus 0.35 to 0.47 s for 150 MiB sent and returned, with about the same transfer speed.
+
+### How does running usbfluxd-blood without root compare to usbfluxd, and is traffic encrypted?
+
+Unlike usbfluxd, which always takes over the system socket, usbfluxd-blood can run without root on a separate socket path via --socket and USBMUXD_SOCKET_ADDRESS, or use sudo with --replace-socket for /var/run/usbmuxd. The protocol has no authentication or encryption, so only use it on trusted networks and pass --no-mdns to disable automatic mDNS discovery.
